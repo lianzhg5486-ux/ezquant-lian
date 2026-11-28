@@ -21,6 +21,7 @@
 | 每日信号 | ETF 技术面分析、低波轮动信号及异常提醒 |
 | 数据可视化 | 收益曲线、回撤曲线、资产配置及相关性图表 |
 | 指数估值 | 蛋卷基金指数估值数据获取、PE/PB历史百分位、ROE及股息率分析 |
+| ETF 资金流看板 | 按份额变化×单位净值估算分类净流入，展示最近 N 个交易日资金动向（沪深300） |
 
 ## 📦 安装与环境
 
@@ -384,6 +385,54 @@ indices = list_valuation_indices()
 print(indices)
 ```
 
+### 10. ETF 资金流看板（沪深300）
+
+复刻「分类净流入 · 最近 22 个交易日（亿元）」的口径，按沪深300规模领先的
+6 只 ETF 展示每日资金净流入。
+
+计算口径：
+
+```
+某基金某日净流入(亿元)
+    = (当日份额 - 上一交易日份额) × 资金归属日单位净值 / 1e8
+```
+
+数据源均通过 AkShare 获取：上交所份额 `fund_etf_scale_sse`、
+深交所份额 `fund_scale_daily_szse`、单位净值 `fund_exchange_nav_hist_em`。
+
+```python
+from ezquant import get_flow_board, get_flow_report, list_flow_etfs
+
+# 查看内置 ETF 篮子
+print(list_flow_etfs())
+# {'300ETF': '510300', 'HS300ETF': '510310', '华夏300': '510330',
+#  '沪深300ETF嘉实': '159919', '天弘300': '515330', '广发300': '510360'}
+
+# 方式一：直接打印文本报告
+print(get_flow_report(days=22))
+
+# 方式二：获取结构化 DataFrame（索引为日期，每只 ETF 一列，含「合计」）
+board = get_flow_board(days=22)
+print(board.tail())
+
+board.to_csv("hs300_flow_board.csv", encoding="utf-8-sig")
+```
+
+输出示例（单位：亿元）：
+
+```
+日期          合计       300ETF   HS300ETF  华夏300   沪深300ETF嘉实  天弘300  广发300
+2026-11-20  +425.12  +146.81   +43.30    +8.55    +226.33     +0.00  +0.14
+2026-11-25  +250.21   +44.25   +87.86  +118.52    -0.04       -0.89  +0.50
+2026-11-26   +29.66    +7.08   +19.47    +1.57    +0.00       +0.00  +1.55
+2026-11-27   +93.52   +63.52   +11.05    +8.36   +10.27       +0.04  +0.29
+```
+
+注意：净流入为「份额变化 × 单位净值」的估算值，并非官方公布的净申赎金额；
+数据按交易日对齐，缺失日期保留空值，不人为补造。
+
+完整示例见 `examples/observation/etf_flow.py`。
+
 
 ---
 
@@ -399,13 +448,16 @@ ezquant-lian/
 │   ├── backtest.py                # 历史回测引擎
 │   ├── portfolio.py               # 投资组合管理
 │   ├── signal.py                  # 每日信号生成
-│   └── plot.py                    # 数据可视化
-    ├── valuation.py                 # 蛋卷指数估值数据获取及查询
+│   ├── plot.py                    # 数据可视化
+│   ├── fundflow.py                # ETF资金流看板（份额×净值估算净流入）
+│   └── valuation.py               # 蛋卷指数估值数据获取及查询
 │
 ├── examples/                      # 示例程序
 │   ├── quickstart.py
 │   ├── etf_rotation.py
-│   └── portfolio_optimization.py
+│   ├── portfolio_optimization.py
+│   └── observation/
+│       └── etf_flow.py            # ETF资金流看板示例
 │
 ├── docs/                          # 项目文档
 │

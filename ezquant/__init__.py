@@ -5,6 +5,7 @@ ezquant - A股 ETF 量化研究工具包
 
 主要模块：
 - data: ETF、指数历史行情（AkShare）
+- fundflow: ETF 资金流看板（份额变化 × 净值估算净流入）
 - valuation: 指数估值快照（蛋卷基金）
 - strategy: 量化交易策略
 - backtest: 历史回测引擎
@@ -29,6 +30,21 @@ from ezquant.data import (
     ETF_POOL,
     INDEX_POOL,
     ETF_INDEX_MAP,
+)
+
+# ============================================================
+# ETF 资金流看板：交易所份额 × 单位净值
+# ============================================================
+
+from ezquant.fundflow import (
+    get_flow_board,
+    get_flow_report,
+    calc_etf_flow,
+    get_etf_share,
+    get_etf_nav,
+    format_flow_board,
+    list_flow_etfs,
+    HS300_FLOW_ETF_POOL,
 )
 
 # ============================================================

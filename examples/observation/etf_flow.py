@@ -1,113 +1,90 @@
-
 """
-沪深300 ETF 净申购金额观测
+ETF 资金流看板示例
+==================
+沪深300 ETF 最近 N 个交易日每日净流入。
 
-运行：
+口径：
+净流入 = (当日份额 - 上一交易日份额) × 当日单位净值 / 1e8
+
+用法：
 python examples/observation/etf_flow.py
 """
 
 import sys
-from pathlib import Path
+import os
 
-ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(
+    0,
+    os.path.dirname(
+        os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))
+        )
+    )
+)
 
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+import pandas as pd
 
-import matplotlib.pyplot as plt
-
-from ezquant.observation.etf_flow import get_etf_flow
+from ezquant.fundflow import (
+    get_flow_board,
+    format_flow_board,
+    list_flow_etfs,
+)
 
 
 def main():
-    result = get_etf_flow(
-        index_code="000300",
-        days=22,
+
+    # 1. 查看沪深300 ETF 篮子
+    pool = list_flow_etfs()
+
+    print("沪深300 资金流 ETF 篮子：")
+
+    for name, code in pool.items():
+        print(f"  {name:<16} {code}")
+
+    # 2. 获取资金流数据
+    board = get_flow_board(days=22)
+
+    print("\n沪深300 分类净流入 · 最近22个交易日（亿元）")
+    print("口径：份额变化 × 资金归属日单位净值（估算）")
+
+    print(format_flow_board(board))
+
+    # 3. 各 ETF 累计净流入
+    print("\n各 ETF 近22日累计净流入（亿元）：")
+
+    cum = (
+        board.drop(columns=["合计"])
+        .sum()
+        .sort_values(ascending=False)
     )
 
-    members = result["members"]
-    summary = result["summary"]
-    details = result["details"]
+    print(cum.round(2).to_string())
 
-    print("\n" + "=" * 65)
-    print("沪深300 ETF 净申购金额估算")
-    print("=" * 65)
-
-    print(f"\nETF 数量：{len(members)}")
-
-    print("\n【ETF 成员名单】")
-    print(members.to_string(index=False))
-
-    print("\n【最近22个交易日净申购金额】单位：亿元")
-    print(summary.to_string(index=False))
-
-    latest_date = summary["日期"].max()
-
-    latest = details[
-        details["日期"] == latest_date
-    ].sort_values(
-        "净申购金额_亿元",
-        ascending=False,
+    # 4. 导出 CSV
+    output = os.path.join(
+        os.path.dirname(
+            os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))
+            )
+        ),
+        "output"
     )
 
-    print("\n【最新交易日 ETF 明细】")
+    os.makedirs(output, exist_ok=True)
 
-    print(
-        latest[
-            [
-                "ETF代码",
-                "ETF名称",
-                "净申购金额_亿元",
-                "数据状态",
-            ]
-        ].to_string(index=False)
+    board.to_csv(
+        os.path.join(output, "沪深300ETF_资金流看板.csv"),
+        encoding="utf-8-sig"
     )
-
-    output = ROOT / "output"
-    output.mkdir(exist_ok=True)
-
-    summary.to_csv(
-        output / "沪深300ETF_每日净申购估算.csv",
-        index=False,
-        encoding="utf-8-sig",
-    )
-
-    details.to_csv(
-        output / "沪深300ETF_净申购明细.csv",
-        index=False,
-        encoding="utf-8-sig",
-    )
-
-    plot_data = summary.dropna(
-        subset=["净申购金额_亿元"]
-    )
-
-    if not plot_data.empty:
-        plt.figure(figsize=(13, 5))
-
-        plt.bar(
-            plot_data["日期"].dt.strftime("%m-%d"),
-            plot_data["净申购金额_亿元"],
-        )
-
-        plt.axhline(0, linewidth=0.8)
-
-        plt.title("沪深300 ETF 每日净申购金额估算")
-        plt.xlabel("交易日")
-        plt.ylabel("净申购金额（亿元）")
-
-        plt.xticks(rotation=45)
-        plt.tight_layout()
-
-        plt.savefig(
-            output / "沪深300ETF_每日净申购估算.png",
-            dpi=150,
-        )
-
-        plt.show()
 
     print(f"\n文件已保存到：{output}")
 
 
 if __name__ == "__main__":
+
+    pd.set_option(
+        "display.unicode.east_asian_width",
+        True
+    )
+
     main()
