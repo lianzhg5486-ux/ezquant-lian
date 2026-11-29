@@ -395,7 +395,7 @@ def get_flow_board(
         可选首列「合计」。
     """
     if etf_pool is None:
-    etf_pool = ALL_FLOW_ETF_POOL
+        etf_pool = ALL_FLOW_ETF_POOL
 
     all_dates = _get_trading_days(days, end=end)
     show_dates = all_dates[1:]

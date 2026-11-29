@@ -36,7 +36,7 @@ def main():
     # 1. 查看沪深300 ETF 篮子
     pool = list_flow_etfs()
 
-    print("沪深300 资金流 ETF 篮子：")
+    print("宽基 ETF 资金流看板：")
 
     for name, code in pool.items():
         print(f"  {name:<16} {code}")
@@ -44,7 +44,7 @@ def main():
     # 2. 获取资金流数据
     board = get_flow_board(days=22)
 
-    print("\n沪深300 分类净流入 · 最近22个交易日（亿元）")
+    print(f"\n宽基 ETF 分类净流入 · 最近22个交易日（亿元）")
     print("口径：份额变化 × 资金归属日单位净值（估算）")
 
     print(format_flow_board(board))
