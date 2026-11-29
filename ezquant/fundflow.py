@@ -41,6 +41,81 @@ HS300_FLOW_ETF_POOL = {
     "广发300": "510360",
 }
 
+# ============================================================
+# 宽基 ETF 分类池
+# ============================================================
+
+# 中证A500
+A500_FLOW_ETF_POOL = {
+    f"A500-{code}": code
+    for code in [
+        "563360", "159352", "159338", "159361",
+        "512050", "563800", "159351", "563220",
+    ]
+}
+
+# 创业板指
+CHINEXT_FLOW_ETF_POOL = {
+    f"创业板-{code}": code
+    for code in [
+        "159915", "159952", "159977", "159948", "159957",
+    ]
+}
+
+# 创业板50
+CHINEXT50_FLOW_ETF_POOL = {
+    f"创业板50-{code}": code
+    for code in ["159949", "159682"]
+}
+
+# 科创50
+STAR50_FLOW_ETF_POOL = {
+    f"科创50-{code}": code
+    for code in [
+        "588000", "588080", "588060", "588050", "588090",
+    ]
+}
+
+# 上证50（指数代码：000016）
+SSE50_FLOW_ETF_POOL = {
+    f"上证50-{code}": code
+    for code in ["510050", "510100"]
+}
+
+# 中证500（指数代码：000905）
+CSI500_FLOW_ETF_POOL = {
+    f"中证500-{code}": code
+    for code in ["510500", "159922", "512500", "510580"]
+}
+
+# 中证1000（指数代码：000852）
+CSI1000_FLOW_ETF_POOL = {
+    f"中证1000-{code}": code
+    for code in [
+        "512100", "159845", "560010", "159633", "159629",
+    ]
+}
+
+# 所有宽基 ETF 分类
+FLOW_ETF_POOLS = {
+    "沪深300": HS300_FLOW_ETF_POOL,
+    "中证A500": A500_FLOW_ETF_POOL,
+    "创业板": CHINEXT_FLOW_ETF_POOL,
+    "创业板50": CHINEXT50_FLOW_ETF_POOL,
+    "科创50": STAR50_FLOW_ETF_POOL,
+    "上证50": SSE50_FLOW_ETF_POOL,
+    "中证500": CSI500_FLOW_ETF_POOL,
+    "中证1000": CSI1000_FLOW_ETF_POOL,
+}
+
+# 默认资金流看板：所有宽基 ETF
+ALL_FLOW_ETF_POOL = {
+    name: code
+    for pool in FLOW_ETF_POOLS.values()
+    for name, code in pool.items()
+}
+
+
 # 交易日历基准标的（用于取得最近 N 个交易日）
 CALENDAR_ETF = "510300"
 
@@ -320,7 +395,7 @@ def get_flow_board(
         可选首列「合计」。
     """
     if etf_pool is None:
-        etf_pool = HS300_FLOW_ETF_POOL
+    etf_pool = ALL_FLOW_ETF_POOL
 
     all_dates = _get_trading_days(days, end=end)
     show_dates = all_dates[1:]
@@ -382,15 +457,14 @@ def format_flow_board(board, digits=2):
 
 
 def get_flow_report(days=DEFAULT_WINDOW, end=None):
-    """
-    生成可直接打印的资金流报告文本。
-    """
+    """生成可直接打印的资金流报告文本。"""
     board = get_flow_board(days=days, end=end)
+
     lines = [
-        f"沪深300 分类净流入 · 最近 {days} 个交易日（亿元）",
+        f"宽基 ETF 分类净流入 · 最近 {days} 个交易日（亿元）",
         "=" * 60,
         "口径：份额变化 × 资金归属日单位净值（估算）",
-        f"篮子：{len(HS300_FLOW_ETF_POOL)} 只沪深300规模领先 ETF",
+        f"ETF数量：{len(ALL_FLOW_ETF_POOL)} 只",
         "",
         format_flow_board(board),
         "",
@@ -404,5 +478,5 @@ def get_flow_report(days=DEFAULT_WINDOW, end=None):
 # ============================================================
 
 def list_flow_etfs():
-    """返回资金流看板的 ETF 篮子。"""
-    return dict(HS300_FLOW_ETF_POOL)
+    """返回全部宽基 ETF 池。"""
+    return dict(ALL_FLOW_ETF_POOL)
