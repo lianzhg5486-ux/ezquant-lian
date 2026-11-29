@@ -362,8 +362,10 @@ def get_share_sz_raw(dates, cache_dir=None):
         end_s = month_end.strftime("%Y%m%d")
         cache_path = root / f"{period}.pkl"
 
+        # 已结束月份使用缓存；当前自然月强制刷新，避免月中缓存过期。
+        is_current_month = period == pd.Timestamp.today().to_period("M")
         cached = _read_cache(cache_path)
-        if cached is not None and not cached.empty:
+        if not is_current_month and cached is not None and not cached.empty:
             frames.append(cached)
             continue
 

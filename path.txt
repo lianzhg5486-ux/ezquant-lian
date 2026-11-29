@@ -4,3 +4,5 @@ git remote -v
 git config --global http.proxy http://127.0.0.1:7890
 git config --global https.proxy http://127.0.0.1:7890
 Test-NetConnection 127.0.0.1 -Port 7890
+
+看板启动命令：& "G:\Program Files\Python311\python.exe" -m streamlit run examples\observation\fundflow_dashboard.py
