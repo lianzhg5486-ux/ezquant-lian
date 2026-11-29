@@ -6,9 +6,9 @@
 
 首次运行会从2020年开始回补历史数据，耗时取决于交易所接口速度。
 成功获取的数据会缓存在 output/fundflow_cache，后续运行优先读取缓存。
+本程序只采集一次37只ETF明细，再由明细生成分类汇总。
 """
 
-import os
 import sys
 from pathlib import Path
 
@@ -26,7 +26,7 @@ from ezquant.fundflow import (
     FLOW_ETF_POOLS,
     DEFAULT_START,
     get_flow_board,
-    get_flow_category_board,
+    build_flow_category_board,
     format_flow_board,
 )
 
@@ -48,13 +48,9 @@ def _draw_flow_pair(fig, spec, series, title, show_year_labels=True):
 
     series = pd.to_numeric(series, errors="coerce").sort_index()
     series.index = pd.to_datetime(series.index)
-    # 不填补缺失值；cumsum只累计可用日度值，缺失日仍显示为空档
     cumulative = series.cumsum()
 
-    ax_cum.plot(
-        series.index, cumulative,
-        linewidth=1.15, color="#2878B5"
-    )
+    ax_cum.plot(series.index, cumulative, linewidth=1.15, color="#2878B5")
     ax_cum.axhline(0, linewidth=0.55, color="0.55")
     ax_cum.set_title(title, fontsize=9, loc="left", pad=3)
     ax_cum.grid(True, axis="y", alpha=0.22, linewidth=0.5)
@@ -62,18 +58,14 @@ def _draw_flow_pair(fig, spec, series, title, show_year_labels=True):
     ax_cum.tick_params(axis="y", labelsize=7)
     ax_cum.margins(x=0.005)
 
-    colors = ["#D9534F" if v < 0 else "#2E9D65" for v in series.fillna(0)]
+    colors = ["#D9534F" if pd.notna(v) and v < 0 else "#2E9D65" for v in series]
     ax_daily.bar(series.index, series.values, width=1.0, color=colors, linewidth=0)
     ax_daily.axhline(0, linewidth=0.65, color="0.35")
     ax_daily.grid(True, axis="y", alpha=0.22, linewidth=0.5)
     ax_daily.tick_params(axis="y", labelsize=7)
     ax_daily.tick_params(axis="x", labelsize=7, length=2)
-    ax_daily.margins(x=0.005)
-
-    locator = mdates.YearLocator()
-    formatter = mdates.DateFormatter("%Y")
-    ax_daily.xaxis.set_major_locator(locator)
-    ax_daily.xaxis.set_major_formatter(formatter)
+    ax_daily.xaxis.set_major_locator(mdates.YearLocator())
+    ax_daily.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
     if not show_year_labels:
         ax_daily.tick_params(axis="x", labelbottom=False)
     return ax_cum, ax_daily
@@ -116,17 +108,20 @@ def main():
     print(f"开始获取宽基ETF历史资金流：{start} 至今")
     print(f"ETF数量：{len(ALL_FLOW_ETF_POOL)}")
 
-    # 逐只ETF日度明细：37列+合计列
+    # 只进行一次全量数据采集：37只ETF明细+合计
     detail = get_flow_board(
         etf_pool=ALL_FLOW_ETF_POOL,
         start=start,
         include_total=True,
+        sh_max_workers=1,
+        sh_request_interval=1.0,
+        sh_max_retries=3,
     )
     detail_csv = output / "宽基ETF_日度资金流.csv"
     detail.to_csv(detail_csv, encoding="utf-8-sig")
 
-    # 分类汇总：8个分类+全部合计
-    category = get_flow_category_board(start=start)
+    # 分类汇总完全由detail内存数据计算，不再请求交易所或净值接口
+    category = build_flow_category_board(detail.drop(columns=["合计"], errors="ignore"))
     category_csv = output / "宽基ETF_指数分类日度资金流.csv"
     category.to_csv(category_csv, encoding="utf-8-sig")
 
@@ -138,7 +133,10 @@ def main():
     print("\n最近22个交易日资金流：")
     print(format_flow_board(detail.tail(22)))
     print("\n累计净流入排名（亿元）：")
-    ranking = detail.drop(columns=["合计"]).sum(min_count=1).sort_values(ascending=False)
+    ranking = (
+        detail.drop(columns=["合计"], errors="ignore")
+        .sum(min_count=1).sort_values(ascending=False)
+    )
     print(ranking.round(2).to_string())
 
     print("\n输出完成：")

@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 import os
+import threading
 import time
 
 import pandas as pd
@@ -85,6 +86,9 @@ DEFAULT_WINDOW = 22
 DEFAULT_START = "2020-01-01"
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "output" / "fundflow_cache"
 
+# 上交所接口采用全局串行节流，避免多线程同时发起请求。
+_SSE_REQUEST_LOCK = threading.Lock()
+
 
 # ============================================================
 # 基础工具与缓存
@@ -129,7 +133,7 @@ def _read_cache(path):
         if path.exists():
             return pd.read_pickle(path)
     except Exception:
-        # 缓存损坏时重新请求，不影响主流程
+        # 缓存损坏时删除并重新请求
         try:
             path.unlink()
         except OSError:
@@ -196,7 +200,6 @@ def _get_trading_days_range(start, end=None):
 def _get_trading_days(n, end=None):
     """兼容旧接口：最近 n 个展示交易日，额外返回前一日作为计算基准。"""
     end_date = pd.Timestamp(end) if end else pd.Timestamp.today()
-    # 120自然日对22个交易日足够；若节假日/停市导致不足则逐步扩大
     span = 120
     while span <= 720:
         dates = _get_trading_days_range(end_date - pd.Timedelta(days=span), end=end_date)
@@ -207,13 +210,24 @@ def _get_trading_days(n, end=None):
 
 
 # ============================================================
-# 上交所份额：每日全市场快照缓存
+# 上交所份额：每日全市场快照缓存 + 节流 + 重试
 # ============================================================
 
-def fetch_share_snapshots_sh(dates, max_workers=3, cache_dir=None, request_interval=0.15):
+def fetch_share_snapshots_sh(
+    dates,
+    max_workers=1,
+    cache_dir=None,
+    request_interval=1.0,
+    max_retries=3,
+    retry_backoff=(2, 5, 10),
+):
     """
     每个交易日请求一次上交所全市场快照。
-    成功数据按日缓存；默认并发3，避免首次历史回补时请求过猛。
+
+    默认串行请求（max_workers=1），请求间隔1秒；失败后最多重试3次。
+    重试等待依次为2/5/10秒。只有非空成功结果才写入缓存。
+    max_workers参数保留兼容性；为保护接口，即使传入大于1，也会通过
+    全局锁串行执行实际的上交所网络请求。
     """
     ak = _get_akshare()
     root = _cache_root(cache_dir) / "sse_daily"
@@ -229,21 +243,54 @@ def fetch_share_snapshots_sh(dates, max_workers=3, cache_dir=None, request_inter
             missing.append(key)
 
     def fetch_one(date):
-        try:
-            if request_interval:
-                time.sleep(request_interval)
-            raw = ak.fund_etf_scale_sse(date=date.replace("-", ""))
-            if raw is None or raw.empty:
-                return date, None
-            raw = raw.copy()
-            raw["基金代码"] = raw["基金代码"].astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(6)
-            _write_cache(root / f"{date}.pkl", raw)
-            return date, raw
-        except Exception as exc:
-            return date, exc
+        last_error = None
+        total_attempts = max(1, int(max_retries) + 1)
+
+        for attempt in range(1, total_attempts + 1):
+            try:
+                # 锁覆盖等待和请求本身，确保不同线程也不会并发打到上交所。
+                with _SSE_REQUEST_LOCK:
+                    if request_interval and request_interval > 0:
+                        time.sleep(float(request_interval))
+                    raw = ak.fund_etf_scale_sse(date=date.replace("-", ""))
+
+                if raw is None or raw.empty:
+                    raise ValueError("接口返回空数据")
+
+                raw = raw.copy()
+                if "基金代码" not in raw.columns or "基金份额" not in raw.columns:
+                    raise ValueError(f"接口字段不完整：{list(raw.columns)}")
+
+                raw["基金代码"] = (
+                    raw["基金代码"].astype(str)
+                    .str.replace(r"\.0$", "", regex=True)
+                    .str.zfill(6)
+                )
+                _write_cache(root / f"{date}.pkl", raw)
+                return date, raw
+
+            except Exception as exc:
+                last_error = exc
+                if attempt < total_attempts:
+                    wait = (
+                        retry_backoff[min(attempt - 1, len(retry_backoff) - 1)]
+                        if retry_backoff else 2
+                    )
+                    print(
+                        f"[资金流] {date} 上交所请求第 {attempt} 次失败：{exc}；"
+                        f"{wait} 秒后重试"
+                    )
+                    time.sleep(wait)
+
+        return date, last_error
 
     if missing:
-        print(f"[资金流] 上交所快照：缓存命中 {len(snapshots)} 天，待请求 {len(missing)} 天")
+        print(
+            f"[资金流] 上交所快照：缓存命中 {len(snapshots)} 天，"
+            f"待请求 {len(missing)} 天；串行节流，失败最多重试{max_retries}次"
+        )
+        # max_workers保留在公开接口中，但请求函数内部有全局锁，
+        # 实际网络请求仍串行，避免并发触发服务端限流。
         with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as executor:
             futures = [executor.submit(fetch_one, d) for d in missing]
             for future in as_completed(futures):
@@ -252,9 +299,18 @@ def fetch_share_snapshots_sh(dates, max_workers=3, cache_dir=None, request_inter
                     snapshots[date] = result
                 else:
                     snapshots[date] = None
-                    if result is not None:
-                        print(f"[资金流] {date} 上交所快照获取失败：{result}")
+                    print(f"[资金流] {date} 上交所快照最终失败：{result}")
 
+    success_count = sum(
+        isinstance(snapshots.get(d), pd.DataFrame) and not snapshots[d].empty
+        for d in [_date_str(x) for x in dates]
+    )
+    failed_count = len(dates) - success_count
+    if failed_count:
+        print(
+            f"[资金流] 上交所快照本轮结果：成功 {success_count} 天，"
+            f"缺失/失败 {failed_count} 天；失败日期不会缓存，下次运行可补抓"
+        )
     return snapshots
 
 
@@ -283,30 +339,110 @@ def get_share_sh(code, dates, snapshots=None):
 # ============================================================
 
 def get_share_sz_raw(dates, cache_dir=None):
+    """
+    获取深交所ETF区间份额数据。
+
+    不再把多年日期一次性传给接口，而是按自然月分段请求并缓存。
+    这样可以规避长区间请求返回空数据或响应不完整的问题。
+    """
     ak = _get_akshare()
     dates = [_date_str(d) for d in dates]
-    start, end = dates[0], dates[-1]
-    path = _cache_root(cache_dir) / "szse_range" / f"{start}_{end}.pkl"
-    cached = _read_cache(path)
-    if cached is not None and not cached.empty:
-        return cached
+    start = pd.Timestamp(dates[0]).normalize()
+    end = pd.Timestamp(dates[-1]).normalize()
+    root = _cache_root(cache_dir) / "szse_monthly"
 
-    try:
-        raw = ak.fund_scale_daily_szse(
-            start_date=_date_str(start, compact=True),
-            end_date=_date_str(end, compact=True),
-            symbol="ETF",
+    frames = []
+    failed_months = []
+
+    months = pd.period_range(start=start, end=end, freq="M")
+    for period in months:
+        month_start = max(start, period.start_time.normalize())
+        month_end = min(end, period.end_time.normalize())
+        start_s = month_start.strftime("%Y%m%d")
+        end_s = month_end.strftime("%Y%m%d")
+        cache_path = root / f"{period}.pkl"
+
+        cached = _read_cache(cache_path)
+        if cached is not None and not cached.empty:
+            frames.append(cached)
+            continue
+
+        raw = None
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                # 每次只请求一个自然月，避免多年区间一次性请求。
+                raw = ak.fund_scale_daily_szse(
+                    start_date=start_s,
+                    end_date=end_s,
+                    symbol="ETF",
+                )
+                if raw is None or raw.empty:
+                    raise ValueError("接口返回空数据")
+                required = {"基金代码", "日期", "基金份额"}
+                missing = required.difference(raw.columns)
+                if missing:
+                    raise ValueError(f"接口缺少字段：{sorted(missing)}")
+                break
+            except Exception as exc:
+                last_error = exc
+                raw = None
+                if attempt < 3:
+                    wait = (2, 5)[attempt - 1]
+                    print(
+                        f"[资金流] 深交所份额 {period} 第{attempt}次请求失败："
+                        f"{exc}；{wait}秒后重试"
+                    )
+                    time.sleep(wait)
+
+        if raw is None or raw.empty:
+            failed_months.append((str(period), last_error))
+            print(f"[资金流] 深交所份额 {period} 最终获取失败：{last_error}")
+            continue
+
+        raw = raw.copy()
+        raw["基金代码"] = (
+            raw["基金代码"].astype(str)
+            .str.replace(r"\.0$", "", regex=True)
+            .str.zfill(6)
         )
-    except Exception as exc:
-        raise RuntimeError(f"获取深交所份额失败：{exc}") from exc
+        raw["日期"] = pd.to_datetime(
+            raw["日期"], errors="coerce"
+        ).dt.strftime("%Y-%m-%d")
+        raw = raw.dropna(subset=["日期"])
+        if raw.empty:
+            failed_months.append((str(period), "数据日期字段无法解析"))
+            continue
 
-    if raw is None or raw.empty:
-        raise ValueError("深交所份额接口返回空数据；本次不会缓存空结果")
-    raw = raw.copy()
-    raw["基金代码"] = raw["基金代码"].astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(6)
-    raw["日期"] = pd.to_datetime(raw["日期"], errors="coerce").dt.strftime("%Y-%m-%d")
-    _write_cache(path, raw)
-    return raw
+        _write_cache(cache_path, raw)
+        frames.append(raw)
+        print(f"[资金流] 深交所份额 {period}：获取 {len(raw)} 行并已缓存")
+
+        # 月份之间留出短间隔，降低连续请求压力。
+        time.sleep(0.3)
+
+    if not frames:
+        detail = "；".join(f"{m}: {e}" for m, e in failed_months[:5])
+        raise ValueError(
+            "深交所份额接口分月请求后仍未取得有效数据。"
+            + (f"失败月份：{detail}" if detail else "")
+        )
+
+    result = pd.concat(frames, ignore_index=True)
+    result = result.drop_duplicates(
+        subset=["基金代码", "日期"], keep="last"
+    )
+    result = result.sort_values(["日期", "基金代码"]).reset_index(drop=True)
+
+    if failed_months:
+        months_text = ", ".join(month for month, _ in failed_months)
+        raise RuntimeError(
+            "深交所份额数据存在未获取成功的月份："
+            f"{months_text}。已成功月份已缓存；请稍后重新运行补抓失败月份。"
+        )
+
+    return result
+
 
 
 def get_share_sz(code, dates, raw_df=None, cache_dir=None):
@@ -366,7 +502,10 @@ def get_etf_nav(code, start, end, cache_dir=None):
     raw["净值日期"] = pd.to_datetime(raw["净值日期"], errors="coerce").dt.strftime("%Y-%m-%d")
     raw["单位净值"] = pd.to_numeric(raw["单位净值"], errors="coerce")
     raw = raw.dropna(subset=["净值日期"])
-    series = raw.drop_duplicates("净值日期", keep="last").set_index("净值日期")["单位净值"].sort_index()
+    series = (
+        raw.drop_duplicates("净值日期", keep="last")
+        .set_index("净值日期")["单位净值"].sort_index()
+    )
     if not series.empty:
         _write_cache(path, series)
     return series.rename("单位净值")
@@ -400,7 +539,9 @@ def get_flow_board(
     include_total=True,
     start=None,
     cache_dir=None,
-    sh_max_workers=3,
+    sh_max_workers=1,
+    sh_request_interval=1.0,
+    sh_max_retries=3,
 ):
     """
     生成 ETF 日度资金流表。
@@ -425,7 +566,13 @@ def get_flow_board(
     sz_codes = [c for c in etf_pool.values() if _market_of(c) == "SZ"]
 
     snapshots = (
-        fetch_share_snapshots_sh(all_dates, max_workers=sh_max_workers, cache_dir=cache_dir)
+        fetch_share_snapshots_sh(
+            all_dates,
+            max_workers=sh_max_workers,
+            cache_dir=cache_dir,
+            request_interval=sh_request_interval,
+            max_retries=sh_max_retries,
+        )
         if sh_codes else None
     )
     sz_raw = get_share_sz_raw(all_dates, cache_dir=cache_dir) if sz_codes else None
@@ -450,21 +597,53 @@ def get_flow_board(
     return board
 
 
-def get_flow_category_board(start=DEFAULT_START, end=None, cache_dir=None, sh_max_workers=3):
-    """返回8个分类及全部合计，共9列；各分类按可用ETF逐日汇总。"""
-    boards = {}
-    for category, pool in FLOW_ETF_POOLS.items():
-        print(f"\n========== 正在获取分类：{category} ==========")
-        board = get_flow_board(
-            etf_pool=pool, start=start, end=end, include_total=False,
-            cache_dir=cache_dir, sh_max_workers=sh_max_workers,
-        )
-        boards[category] = board.sum(axis=1, min_count=1).rename(category)
+def build_flow_category_board(detail_board):
+    """
+    从37只ETF明细表直接生成8个分类和全部合计。
+    不发起任何网络请求，避免分类阶段重复抓取历史数据。
+    """
+    if detail_board is None or detail_board.empty:
+        raise ValueError("detail_board不能为空")
 
-    result = pd.concat(boards.values(), axis=1)
+    category_columns = {}
+    for category, pool in FLOW_ETF_POOLS.items():
+        names = [name for name in pool if name in detail_board.columns]
+        if not names:
+            category_columns[category] = _empty_series(detail_board.index, category)
+        else:
+            category_columns[category] = (
+                detail_board[names].sum(axis=1, min_count=1).rename(category)
+            )
+
+    result = pd.concat(category_columns.values(), axis=1)
     result["全部合计"] = result.sum(axis=1, min_count=1)
     result.index.name = "日期"
     return result
+
+
+def get_flow_category_board(
+    start=DEFAULT_START,
+    end=None,
+    cache_dir=None,
+    sh_max_workers=1,
+    detail_board=None,
+):
+    """
+    返回8个分类及全部合计，共9列。
+
+    推荐先调用get_flow_board取得全量ETF明细，再将结果传入detail_board。
+    为兼容旧用法，未传detail_board时仍会自行获取一次全量ETF数据。
+    """
+    if detail_board is None:
+        detail_board = get_flow_board(
+            etf_pool=ALL_FLOW_ETF_POOL,
+            start=start,
+            end=end,
+            include_total=False,
+            cache_dir=cache_dir,
+            sh_max_workers=sh_max_workers,
+        )
+    return build_flow_category_board(detail_board)
 
 
 def format_flow_board(board, digits=2):
