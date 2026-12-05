@@ -1,6 +1,10 @@
+
 """宽基 ETF 资金流交互看板
-运行：streamlit run examples/observation/fundflow_dashboard.py
+
+运行：
+    streamlit run examples/observation/fundflow_dashboard.py
 """
+
 from pathlib import Path
 import sys
 
@@ -9,161 +13,700 @@ sys.path.insert(0, str(ROOT))
 
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import streamlit as st
+from plotly.subplots import make_subplots
 
 from ezquant.fundflow import (
-    ALL_FLOW_ETF_POOL, FLOW_ETF_POOLS, DEFAULT_START,
-    get_flow_board, build_flow_category_board,
+    ALL_FLOW_ETF_POOL,
+    FLOW_ETF_POOLS,
+    DEFAULT_START,
+    get_flow_board,
+    build_flow_category_board,
 )
+
+
+# ============================================================
+# 页面配置
+# ============================================================
 
 OUTPUT = ROOT / "output"
 DETAIL_CSV = OUTPUT / "宽基ETF_日度资金流.csv"
 CATEGORY_CSV = OUTPUT / "宽基ETF_指数分类日度资金流.csv"
 
-st.set_page_config(page_title="宽基 ETF 资金流看板", page_icon="📈", layout="wide")
+st.set_page_config(
+    page_title="宽基 ETF 资金流看板",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
+INDEX_NAMES = list(FLOW_ETF_POOLS.keys())
+
+# 左侧 ETF 分类：创业板和创业板50合并。
+ETF_GROUPS = {
+    "沪深300": FLOW_ETF_POOLS["沪深300"],
+    "中证A500": FLOW_ETF_POOLS["中证A500"],
+    "创业板（含创业板50）": {
+        **FLOW_ETF_POOLS["创业板"],
+        **FLOW_ETF_POOLS["创业板50"],
+    },
+    "科创50": FLOW_ETF_POOLS["科创50"],
+    "上证50": FLOW_ETF_POOLS["上证50"],
+    "中证500": FLOW_ETF_POOLS["中证500"],
+    "中证1000": FLOW_ETF_POOLS["中证1000"],
+}
+
+# 图表配色：红涨绿跌，符合国内市场常见习惯。
+COLOR_INFLOW = "#E53935"
+COLOR_OUTFLOW = "#00A86B"
+COLOR_CUMULATIVE = "#2563EB"
+
+COLOR_GRID = "#E9EDF2"
+COLOR_ZERO = "#AAB4C0"
+COLOR_TEXT = "#344054"
+
+
+# ============================================================
+# 数据读取与更新
+# ============================================================
 
 def load_csv(path):
+    """读取本地资金流 CSV。"""
     if not path.exists():
         return None
+
     df = pd.read_csv(path, index_col=0, parse_dates=True)
     df.index = pd.to_datetime(df.index, errors="coerce")
     df = df.loc[~df.index.isna()].sort_index()
+
     for col in df.columns:
         df[col] = pd.to_numeric(df[col], errors="coerce")
+
     return df
-
-
-def save_latest_data():
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    detail = get_flow_board(
-        etf_pool=ALL_FLOW_ETF_POOL, start=DEFAULT_START,
-        include_total=True, sh_max_workers=1,
-        sh_request_interval=1.0, sh_max_retries=3,
-    )
-    category = build_flow_category_board(
-        detail.drop(columns=["合计"], errors="ignore")
-    )
-    detail.to_csv(DETAIL_CSV, encoding="utf-8-sig")
-    category.to_csv(CATEGORY_CSV, encoding="utf-8-sig")
-    return detail, category
 
 
 @st.cache_data(show_spinner=False)
 def cached_load(path_text, modified_time):
+    """通过文件修改时间识别 CSV 更新。"""
     return load_csv(Path(path_text))
 
 
-def fmt(value):
-    return "—" if pd.isna(value) else f"{value:,.2f} 亿元"
+def save_latest_data():
+    """更新资金流数据并保存 CSV。"""
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+
+    detail = get_flow_board(
+        etf_pool=ALL_FLOW_ETF_POOL,
+        start=DEFAULT_START,
+        include_total=True,
+        sh_max_workers=1,
+        sh_request_interval=1.0,
+        sh_max_retries=3,
+    )
+
+    category = build_flow_category_board(
+        detail.drop(columns=["合计"], errors="ignore")
+    )
+
+    detail.to_csv(DETAIL_CSV, encoding="utf-8-sig")
+    category.to_csv(CATEGORY_CSV, encoding="utf-8-sig")
+
+    return detail, category
 
 
-st.title("📈 宽基 ETF 资金流交互看板")
-st.caption("37 只宽基 ETF · 8 个指数分类 · 资金流估算（亿元）")
+def filter_date(df, date_range):
+    """按照日期范围筛选。"""
+    if df is None or df.empty:
+        return df
+
+    if isinstance(date_range, (tuple, list)) and len(date_range) == 2:
+        start_date, end_date = date_range
+
+        return df.loc[
+            (df.index.date >= start_date)
+            & (df.index.date <= end_date)
+        ]
+
+    return df
+
+
+def format_yuan(value):
+    return f"{value:,.2f} 亿元"
+
+
+# ============================================================
+# 资金流图表
+# ============================================================
+
+def make_flow_figure(series, height=360, show_legend=False):
+    """
+    资金流走势图：
+    上方：累计资金流曲线
+    下方：每日资金流柱状图
+    """
+
+    series = pd.to_numeric(series, errors="coerce").dropna()
+    series = series.sort_index()
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.09,
+        row_heights=[0.62, 0.38],
+        subplot_titles=(
+            "累计资金流（亿元）",
+            "每日资金流（亿元）",
+        ),
+    )
+
+    if series.empty:
+        fig.update_layout(
+            template="plotly_white",
+            height=height,
+            paper_bgcolor="#FFFFFF",
+            plot_bgcolor="#FFFFFF",
+            annotations=[
+                dict(
+                    text="当前日期范围暂无数据",
+                    x=0.5,
+                    y=0.5,
+                    xref="paper",
+                    yref="paper",
+                    showarrow=False,
+                    font=dict(size=14, color="#98A2B3"),
+                )
+            ],
+        )
+        return fig
+
+    cumulative = series.cumsum()
+
+    # --------------------------------------------------------
+    # 累计资金流：加粗蓝色曲线，不使用填充，避免遮挡。
+    # --------------------------------------------------------
+
+    fig.add_trace(
+        go.Scatter(
+            x=cumulative.index,
+            y=cumulative.values,
+            mode="lines",
+            name="累计资金流",
+            line=dict(
+                color=COLOR_CUMULATIVE,
+                width=2.8,
+            ),
+            hovertemplate=(
+                "%{x|%Y-%m-%d}"
+                "<br>累计资金流：%{y:,.2f} 亿元"
+                "<extra></extra>"
+            ),
+        ),
+        row=1,
+        col=1,
+    )
+
+    # --------------------------------------------------------
+    # 每日资金流：高饱和度红绿柱，完全不透明。
+    # --------------------------------------------------------
+
+    bar_colors = [
+        COLOR_INFLOW if value >= 0 else COLOR_OUTFLOW
+        for value in series.values
+    ]
+
+    # 根据实际交易日间隔设置柱宽，避免柱子过细。
+    if len(series.index) > 1:
+        intervals = (
+            series.index.to_series()
+            .diff()
+            .dropna()
+            .dt.total_seconds()
+            * 1000
+        )
+
+        median_interval = intervals.median()
+        bar_width = int(median_interval * 0.82)
+    else:
+        bar_width = 24 * 60 * 60 * 1000
+
+    fig.add_trace(
+        go.Bar(
+            x=series.index,
+            y=series.values,
+            width=bar_width,
+            name="每日资金流",
+            marker=dict(
+                color=bar_colors,
+                opacity=1,
+                line=dict(
+                    width=0,
+                    color=bar_colors,
+                ),
+            ),
+            hovertemplate=(
+                "%{x|%Y-%m-%d}"
+                "<br>每日资金流：%{y:,.2f} 亿元"
+                "<extra></extra>"
+            ),
+        ),
+        row=2,
+        col=1,
+    )
+
+    # --------------------------------------------------------
+    # 零轴：比普通网格线稍明显。
+    # --------------------------------------------------------
+
+    fig.add_hline(
+        y=0,
+        line_width=1.2,
+        line_color=COLOR_ZERO,
+        row=1,
+        col=1,
+    )
+
+    fig.add_hline(
+        y=0,
+        line_width=1.2,
+        line_color=COLOR_ZERO,
+        row=2,
+        col=1,
+    )
+
+    # --------------------------------------------------------
+    # 统一布局。
+    # --------------------------------------------------------
+
+    fig.update_layout(
+        template="plotly_white",
+        height=height,
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        margin=dict(
+            l=12,
+            r=16,
+            t=48,
+            b=12,
+        ),
+        hovermode="x unified",
+        showlegend=show_legend,
+        legend=dict(
+            orientation="h",
+            y=1.12,
+            x=1,
+            xanchor="right",
+            font=dict(size=11),
+        ),
+        font=dict(
+            family="Microsoft YaHei, Arial, sans-serif",
+            size=11,
+            color=COLOR_TEXT,
+        ),
+        bargap=0.08,
+    )
+
+    # X轴。
+    fig.update_xaxes(
+        showgrid=False,
+        showline=True,
+        linecolor="#DCE2E9",
+        tickfont=dict(size=10, color="#667085"),
+        tickformat="%Y-%m",
+        row=2,
+        col=1,
+    )
+
+    fig.update_xaxes(
+        showticklabels=False,
+        showgrid=False,
+        row=1,
+        col=1,
+    )
+
+    # Y轴：浅灰网格线，降低存在感。
+    fig.update_yaxes(
+        title_text="亿元",
+        title_font=dict(size=10, color="#667085"),
+        tickfont=dict(size=10, color="#667085"),
+        gridcolor=COLOR_GRID,
+        gridwidth=0.7,
+        zeroline=False,
+        showline=False,
+        row=1,
+        col=1,
+    )
+
+    fig.update_yaxes(
+        title_text="亿元",
+        title_font=dict(size=10, color="#667085"),
+        tickfont=dict(size=10, color="#667085"),
+        gridcolor=COLOR_GRID,
+        gridwidth=0.7,
+        zeroline=False,
+        showline=False,
+        row=2,
+        col=1,
+    )
+
+    # 子图标题。
+    fig.update_annotations(
+        font=dict(
+            size=11,
+            color="#667085",
+        )
+    )
+
+    return fig
+
+
+def render_flow_chart(title, series, height=360, show_legend=False):
+    """统一渲染资金流走势图。"""
+
+    st.markdown(
+        f"**{title}**"
+    )
+
+    fig = make_flow_figure(
+        series,
+        height=height,
+        show_legend=show_legend,
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        theme=None,
+        config={
+            "displaylogo": False,
+            "displayModeBar": "hover",
+            "responsive": True,
+            "scrollZoom": True,
+        },
+    )
+
+
+# ============================================================
+# 页面标题
+# ============================================================
+
+st.title("📈 宽基 ETF 资金流看板")
+
+st.caption(
+    "37 只宽基 ETF · 8 个指数 · "
+    "资金流估算单位：亿元"
+)
+
+
+# ============================================================
+# 左侧边栏
+# ============================================================
 
 with st.sidebar:
-    st.header("数据更新")
-    if st.button("🔄 更新数据", type="primary", use_container_width=True):
+
+    st.header("⚙️ 数据与筛选")
+
+    if st.button(
+        "🔄 更新资金流数据",
+        type="primary",
+        use_container_width=True,
+    ):
         try:
-            with st.spinner("正在更新历史数据，请稍候……"):
+            with st.spinner("正在更新历史资金流数据，请稍候……"):
                 detail, _ = save_latest_data()
+
             cached_load.clear()
-            st.success(f"更新完成，数据截至 {detail.index.max():%Y-%m-%d}")
+
+            st.success(
+                f"更新完成，数据截至 "
+                f"{detail.index.max():%Y-%m-%d}"
+            )
+
             st.rerun()
+
         except Exception as exc:
-            st.error(f"更新失败：{exc}")
+            st.error(f"数据更新失败：{exc}")
             st.exception(exc)
-    st.caption("复用历史缓存；当前月份和缺失数据会重新获取。")
+
+    st.caption(
+        "复用本地历史缓存；当前月份和缺失数据会重新获取。"
+    )
+
     st.divider()
 
-detail_mtime = DETAIL_CSV.stat().st_mtime if DETAIL_CSV.exists() else 0
-category_mtime = CATEGORY_CSV.stat().st_mtime if CATEGORY_CSV.exists() else 0
+    # 总览 + 7个 ETF 分类。
+    st.subheader("ETF 分类")
+
+    selected_group = st.selectbox(
+        "选择页面",
+        options=["总览"] + list(ETF_GROUPS.keys()),
+        index=0,
+    )
+
+    st.divider()
+
+    st.subheader("日期范围")
+
+
+# ============================================================
+# 读取本地数据
+# ============================================================
+
+detail_mtime = (
+    DETAIL_CSV.stat().st_mtime
+    if DETAIL_CSV.exists()
+    else 0
+)
+
+category_mtime = (
+    CATEGORY_CSV.stat().st_mtime
+    if CATEGORY_CSV.exists()
+    else 0
+)
+
 detail = cached_load(str(DETAIL_CSV), detail_mtime)
 category = cached_load(str(CATEGORY_CSV), category_mtime)
 
 if detail is None or category is None:
-    st.info("尚无本地 CSV。请点击左侧「更新数据」进行首次历史采集。")
+    st.info(
+        "目前还没有本地资金流数据。"
+        "请点击左侧「更新资金流数据」进行首次历史采集。"
+    )
     st.stop()
+
 if detail.empty or category.empty:
-    st.warning("CSV 没有可展示的数据，请点击「更新数据」重新采集。")
+    st.warning(
+        "本地 CSV 没有可展示的数据，请重新采集。"
+    )
     st.stop()
+
+
+# ============================================================
+# 日期范围筛选
+# ============================================================
+
+date_min = detail.index.min().date()
+date_max = detail.index.max().date()
+
 
 with st.sidebar:
-    view = st.radio("分析视图", ["全部合计", "指数分类", "单只 ETF"])
-    if view == "全部合计":
-        source, name = detail, "合计"
-    elif view == "指数分类":
-        source = category
-        name = st.selectbox("指数分类", list(FLOW_ETF_POOLS) + ["全部合计"])
-    else:
-        source = detail
-        name = st.selectbox("ETF", list(ALL_FLOW_ETF_POOL))
-
-    dmin, dmax = source.index.min().date(), source.index.max().date()
-    date_range = st.date_input("日期范围", value=(dmin, dmax), min_value=dmin, max_value=dmax)
-
-st.caption(f"数据区间：{detail.index.min():%Y-%m-%d} 至 {detail.index.max():%Y-%m-%d}")
-series = pd.to_numeric(source[name], errors="coerce")
-if isinstance(date_range, (tuple, list)) and len(date_range) == 2:
-    series = series.loc[
-        (series.index.date >= date_range[0]) & (series.index.date <= date_range[1])
-    ]
-series = series.dropna()
-if series.empty:
-    st.warning("当前筛选区间没有有效数据。")
-    st.stop()
-
-cum = series.cumsum()
-latest = series.iloc[-1]
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("区间累计净流入", fmt(series.sum()))
-m2.metric("最新交易日净流入", fmt(latest), delta=series.index[-1].strftime("%Y-%m-%d"))
-m3.metric("净流入天数", f"{int((series > 0).sum())} 天")
-m4.metric("净流出天数", f"{int((series < 0).sum())} 天")
-
-st.subheader(f"{name} · 资金流走势")
-fig = make_subplots(
-    rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06,
-    row_heights=[0.66, 0.34],
-    subplot_titles=("累计资金流（亿元）", "每日资金流（亿元）"),
-)
-fig.add_trace(go.Scatter(
-    x=cum.index, y=cum.values, mode="lines", name="累计资金流",
-    line=dict(width=2, color="#2878B5"),
-    hovertemplate="%{x|%Y-%m-%d}<br>累计：%{y:,.2f} 亿元<extra></extra>",
-), row=1, col=1)
-colors = ["#D9534F" if v < 0 else "#2E9D65" for v in series.values]
-fig.add_trace(go.Bar(
-    x=series.index, y=series.values, name="每日资金流", marker_color=colors,
-    hovertemplate="%{x|%Y-%m-%d}<br>当日：%{y:,.2f} 亿元<extra></extra>",
-), row=2, col=1)
-fig.add_hline(y=0, line_width=1, line_color="gray", row=1, col=1)
-fig.add_hline(y=0, line_width=1, line_color="gray", row=2, col=1)
-fig.update_layout(
-    height=680, hovermode="x unified",
-    margin=dict(l=20, r=20, t=65, b=20),
-    legend=dict(orientation="h", y=1.08, x=1, xanchor="right"),
-)
-fig.update_yaxes(title_text="亿元", row=1, col=1)
-fig.update_yaxes(title_text="亿元", row=2, col=1)
-fig.update_xaxes(rangeslider_visible=True, row=2, col=1)
-st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
-
-with st.expander("查看日度数据", expanded=False):
-    table = pd.DataFrame({
-        "每日资金流（亿元）": series,
-        "累计资金流（亿元）": cum,
-    })
-    st.dataframe(table.sort_index(ascending=False).style.format("{:,.2f}"),
-                 use_container_width=True, height=420)
-    st.download_button(
-        "下载当前筛选数据 CSV",
-        table.to_csv(encoding="utf-8-sig").encode("utf-8-sig"),
-        file_name=f"{name}_资金流.csv", mime="text/csv",
+    start_date = st.date_input(
+        "开始日期",
+        value=date_min,
+        min_value=date_min,
+        max_value=date_max,
+        format="YYYY-MM-DD",
+        key="fundflow_start_date",
     )
 
+    end_date = st.date_input(
+        "结束日期",
+        value=date_max,
+        min_value=date_min,
+        max_value=date_max,
+        format="YYYY-MM-DD",
+        key="fundflow_end_date",
+    )
+
+    st.caption(
+        f"数据覆盖：{date_min:%Y-%m-%d} 至 {date_max:%Y-%m-%d}"
+    )
+
+    if start_date > end_date:
+        st.error("开始日期不能晚于结束日期。")
+        st.stop()
+
+    date_range = (start_date, end_date)
+
+
+detail_filtered = filter_date(detail, date_range)
+category_filtered = filter_date(category, date_range)
+
+if detail_filtered.empty:
+    st.warning("当前日期范围没有可展示的数据。")
+    st.stop()
+
+
+# ============================================================
+# 页面一：总览
+# ============================================================
+
+if selected_group == "总览":
+
+    total_series = detail_filtered["合计"].dropna()
+
+    if total_series.empty:
+        st.warning("全部合计暂无有效数据。")
+        st.stop()
+
+    # --------------------------------------------------------
+    # 顶部统计指标
+    # --------------------------------------------------------
+
+    metric1, metric2, metric3, metric4 = st.columns(4)
+
+    metric1.metric(
+        "区间累计资金流",
+        format_yuan(total_series.sum()),
+    )
+
+    metric2.metric(
+        "最新交易日资金流",
+        format_yuan(total_series.iloc[-1]),
+        delta=total_series.index[-1].strftime("%Y-%m-%d"),
+    )
+
+    metric3.metric(
+        "净流入交易日",
+        f"{int((total_series > 0).sum())} 天",
+    )
+
+    metric4.metric(
+        "净流出交易日",
+        f"{int((total_series < 0).sum())} 天",
+    )
+
+    st.divider()
+
+    # --------------------------------------------------------
+    # 全部合计：独占整行
+    # --------------------------------------------------------
+
+    render_flow_chart(
+        "全部合计 · 资金流走势",
+        total_series,
+        height=480,
+        show_legend=True,
+    )
+
+    st.divider()
+
+    # --------------------------------------------------------
+    # 8个指数：两列四行
+    # --------------------------------------------------------
+
+    st.subheader("8 大指数 · 资金流走势")
+
+    st.caption(
+        "各指数独立展示累计资金流和每日资金流。"
+    )
+
+    for row_start in range(0, len(INDEX_NAMES), 2):
+
+        left_col, right_col = st.columns(2, gap="large")
+
+        current_names = INDEX_NAMES[row_start:row_start + 2]
+
+        for col, index_name in zip(
+            [left_col, right_col],
+            current_names,
+        ):
+
+            with col:
+
+                if index_name not in category_filtered.columns:
+                    st.warning(f"{index_name} 暂无数据")
+                    continue
+
+                index_series = category_filtered[index_name].dropna()
+
+                render_flow_chart(
+                    f"{index_name} · 资金流走势",
+                    index_series,
+                    height=330,
+                )
+
+
+# ============================================================
+# 页面二：单个 ETF 分类
+# ============================================================
+
+else:
+
+    selected_pool = ETF_GROUPS[selected_group]
+
+    # 当前分类所有 ETF 名称。
+    etf_names = list(selected_pool.keys())
+
+    st.subheader(f"{selected_group} · ETF 资金流走势")
+
+    st.caption(
+        f"当前分类包含 {len(etf_names)} 只 ETF，"
+        "每只 ETF 独立展示累计资金流和每日资金流。"
+    )
+
+    # 当前分类合计。
+    available_names = [
+        name for name in etf_names
+        if name in detail_filtered.columns
+    ]
+
+    if not available_names:
+        st.warning("当前分类没有可展示的 ETF 数据。")
+        st.stop()
+
+    group_total = detail_filtered[available_names].sum(
+        axis=1,
+        min_count=1,
+    ).dropna()
+
+    # 分类统计指标。
+    metric1, metric2, metric3 = st.columns(3)
+
+    metric1.metric(
+        "分类区间累计资金流",
+        format_yuan(group_total.sum()),
+    )
+
+    metric2.metric(
+        "分类最新交易日资金流",
+        format_yuan(group_total.iloc[-1]) if not group_total.empty else "—",
+    )
+
+    metric3.metric(
+        "ETF 数量",
+        f"{len(available_names)} 只",
+    )
+
+    st.divider()
+
+    # --------------------------------------------------------
+    # 分类内 ETF：两列排列
+    # --------------------------------------------------------
+
+    for row_start in range(0, len(available_names), 2):
+
+        left_col, right_col = st.columns(2, gap="large")
+
+        current_names = available_names[row_start:row_start + 2]
+
+        for col, etf_name in zip(
+            [left_col, right_col],
+            current_names,
+        ):
+
+            with col:
+
+                etf_series = detail_filtered[etf_name].dropna()
+
+                etf_code = selected_pool[etf_name]
+
+                render_flow_chart(
+                    f"{etf_name}（{etf_code}）",
+                    etf_series,
+                    height=350,
+                )
+
+
+# ============================================================
+# 数据说明
+# ============================================================
+
+st.divider()
+
 st.caption(
-    "口径：每日资金流 =（当日基金份额 − 上一交易日基金份额）× 当日单位净值 ÷ 1e8。"
-    "这是估算指标，不等同于交易所公布的官方净申赎金额。"
+    "资金流估算口径：每日资金流 = "
+    "（当日基金份额 − 上一交易日基金份额）"
+    " × 当日单位净值 ÷ 1e8。"
+    "该指标为估算值，不等同于交易所公布的官方净申赎金额。"
 )
