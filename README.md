@@ -122,6 +122,123 @@ D:\GithubProject\ezquant-lian
 - `examples/observation/etf_flow.py`
 - `examples/observation/fundflow_dashboard.py`
 
+## 指数估值历史模块（GPT版）
+
+核心文件：
+
+- `ezquant/index_valuation_GPT.py`
+- `tools/check_index_valuation_cache.py`
+
+旧版 `ezquant/index_valuation.py` 保持不变，新版独立开发。
+
+### 数据源
+
+历史估值数据使用韭圈儿公开接口：
+
+`https://ai2.jiucaishuo.com/api/index-valuation/history`
+
+请求指标：
+
+- PE：历史市盈率
+- PB：历史市净率
+
+数据字段：
+
+- date：估值日期
+- value：PE 或 PB
+- close：指数收盘价
+
+目前支持八个宽基指数：
+
+| 指数 | 代码 |
+|---|---|
+| 沪深300 | 000300.SH |
+| 中证A500 | 000510.SH |
+| 创业板指 | 399006.SZ |
+| 创业板50 | 399673.SZ |
+| 科创50 | 000688.SH |
+| 上证50 | 000016.SH |
+| 中证500 | 000905.SH |
+| 中证1000 | 000852.SH |
+
+### 估值统计口径
+
+完整历史统计：
+
+- 当前 PE、PB
+- P25、P50、P75
+- 历史均值
+- 当前估值百分位
+- 历史样本数及日期范围
+
+百分位计算：
+
+当前估值百分位 = 历史估值中小于等于当前值的样本数 / 有效历史样本数 × 100%
+
+中证A500特殊处理：
+
+- 正式发布日期：2024-09-23
+- 发布日前数据标记为历史回溯数据
+- 完整历史统计保留全部回溯数据
+- 额外计算正式发布后的 PE、PB、分位数及均值
+
+注意：完整历史和正式发布后历史是两种不同统计口径，不应混用。
+
+目前接口传入的 `years2` 参数经测试没有改变实际返回序列，因此不能将返回数据简单解释为严格的近10年数据。
+
+### 缓存机制
+
+缓存目录：
+
+`output/index_valuation_cache/history/`
+
+缓存方式：
+
+- 每个指数单独缓存
+- PE、PB 分开缓存
+- 已有缓存优先读取
+- 过期或缺失数据按模块缓存策略更新
+- PE、PB 日期独立检查
+- 新数据优先覆盖相同日期的旧数据
+
+目前已有八个指数、16份 PE/PB 历史缓存。
+
+### 数据质量检查
+
+执行：
+
+```powershell
+python tools/check_index_valuation_cache.py
+```
+
+检查内容：
+
+1. 日期重复及缺失
+2. 估值空值和非正值
+3. PE/PB 日期集合是否一致
+4. PE/PB 收盘价是否一致
+5. 最新估值日期是否一致
+6. 历史估值分布及分位数
+
+### 运行估值模块
+
+```powershell
+python -m ezquant.index_valuation_GPT
+```
+
+输出目录：
+
+`output/index_valuation_test/`
+
+目前包括：
+
+- `valuation_summary.csv`
+- `cache_quality_detail.csv`
+- `cache_quality_pair_check.csv`
+
+所有缓存和测试输出均保存在本地，不上传 GitHub。
+
+
 ### ETF 范围
 
 目前维护 8 个宽基指数分类，共 37 只 ETF：
@@ -257,6 +374,27 @@ output/
 ```
 
 以上是资金流模块目前使用的主要输出结构。
+output/
+│
+├── fundflow_cache/
+│   ├── nav/
+│   ├── sse_daily/
+│   └── szse_monthly/
+│
+├── index_valuation_cache/
+│   └── history/
+│       ├── 000300.SH_PE.pkl
+│       ├── 000300.SH_PB.pkl
+│       ├── 000510.SH_PE.pkl
+│       ├── 000510.SH_PB.pkl
+│       └── ...                  # 其他指数 PE/PB 缓存
+│
+├── index_valuation_test/
+│   ├── valuation_summary.csv
+│   ├── cache_quality_detail.csv
+│   └── cache_quality_pair_check.csv
+│
+└── 资金流及其他测试输出文件
 
 其他模块如果后续需要保存数据、图表、报告或日志，也统一放在 `output/` 下，并按功能建立子目录。
 
