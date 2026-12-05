@@ -9,7 +9,7 @@ ETF 资金流看板模块
 - 上交所：fund_etf_scale_sse，按交易日获取全市场快照
 - 深交所：fund_scale_daily_szse，按区间获取日频份额
 - 单位净值：fund_exchange_nav_hist_em，不复权
-- 交易日历：fund_etf_hist_em
+- 交易日历：fund_etf_hist_sina
 
 历史数据缓存于 output/fundflow_cache。空数据和失败请求不会写入缓存。
 ############六个模块:ETF池与基础配置\基础工具与缓存\获取基金份额\获取单位净值\计算每只ETF的每日资金流\汇总资金流看板数据
@@ -89,6 +89,9 @@ CALENDAR_ETF = "510300" #借助沪深300 ETF 的历史行情获取交易日历�
 DEFAULT_WINDOW = 22 #默认取最近22个交易日
 DEFAULT_START = "2020-01-01" #默认历史数据起始日期
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "output" / "fundflow_cache" #保存已经获取的历史数据
+# 资金流计算公式版本。
+# 修改资金流计算口径时，将版本号加 1，旧缓存会自动重新计算。
+FLOW_CACHE_VERSION = 1
 
 # 上交所接口采用全局串行节流，避免多线程同时发起请求。
 _SSE_REQUEST_LOCK = threading.Lock()
@@ -164,44 +167,65 @@ def _empty_series(index, name): #生成空数据序列
 # 交易日历
 # ============================================================
 
-def _get_trading_days_range(start, end=None):#给定一个开始日期和结束日期，获取这段时间内的全部交易日，并且额外获取开始日期之前的一个交易日
+
+def _get_trading_days_range(start, end=None):
     """
     返回 [目标区间前一个交易日, start 至 end 的全部交易日]。
+    使用新浪 ETF 历史行情确定交易日历。
     前一个交易日用于计算 start 当日的份额变化。
     """
-    ak = _get_akshare()#调用 _get_akshare()，拿到 AkShare 工具对象，后面就可以通过 ak.xxx() 调用数据接口
-    start = pd.Timestamp(start).normalize()#标准化开始和结束日期
+    ak = _get_akshare()
+
+    start = pd.Timestamp(start).normalize()
     end = pd.Timestamp(end).normalize() if end else pd.Timestamp.today().normalize()
+
     if start > end:
         raise ValueError("start 不能晚于 end")
 
-    query_start = start - pd.Timedelta(days=20)#因为需要找到12月1日之前最近的一个交易日
+    # CALENDAR_ETF 是 510300，属于上交所 ETF。
+    # 新浪接口要求市场前缀，例如 sh510300。
+    calendar_symbol = f"sh{CALENDAR_ETF}"
+
     try:
-        raw = ak.fund_etf_hist_em(#调用 AkShare 获取交易日历
-            symbol=CALENDAR_ETF,#这里使用沪深300 ETF 的历史行情来辅助确定交易日
-            period="daily",
-            start_date=query_start.strftime("%Y%m%d"),
-            end_date=end.strftime("%Y%m%d"),
-            adjust="",
+        raw = ak.fund_etf_hist_sina(
+            symbol=calendar_symbol
         )
     except Exception as exc:
-        raise RuntimeError(f"获取交易日历失败：{exc}") from exc
+        raise RuntimeError(
+            f"使用新浪接口获取交易日历失败：{exc}"
+        ) from exc
 
-    if raw is None or raw.empty or "日期" not in raw.columns:#检查接口返回的数据
-        raise ValueError("未获取到交易日历数据")
+    if raw is None or raw.empty or "date" not in raw.columns:
+        raise ValueError(
+            f"新浪接口未获取到 {calendar_symbol} 的交易日历数据"
+        )
 
-    dates = pd.to_datetime(raw["日期"], errors="coerce").dropna().dt.normalize()#提取、清洗交易日期
+    # 新浪返回完整历史行情，按目标日期范围筛选。
+    dates = pd.to_datetime(
+        raw["date"], errors="coerce"
+    ).dropna().dt.normalize()
+
     dates = sorted(set(d for d in dates if d <= end))
-    before = [d for d in dates if d < start]#找出基准交易日和展示交易日
-    within = [d for d in dates if start <= d <= end]#找出基准交易日和展示交易日
+
+    before = [d for d in dates if d < start]
+    within = [d for d in dates if start <= d <= end]
+
     if not before:
         raise ValueError(
             f"交易日历没有找到 {start:%Y-%m-%d} 之前的基准交易日；"
-            "请检查数据源历史覆盖范围。"
+            "请检查新浪数据的历史覆盖范围。"
         )
+
     if not within:
-        raise ValueError(f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d} 没有交易日")
-    return [_date_str(before[-1])] + [_date_str(d) for d in within]
+        raise ValueError(
+            f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d} 没有交易日"
+        )
+
+    return (
+        [_date_str(before[-1])]
+        + [_date_str(d) for d in within]
+    )
+
 
 
 def _get_trading_days(n, end=None):#获取最近N个交易日
@@ -524,21 +548,273 @@ def get_etf_nav(code, start, end, cache_dir=None):#获取ETF每天的单位净�
 # 净流入计算与看板
 # ============================================================
 
-def calc_etf_flow(#把每日份额变化和单位净值结合起来，计算资金流
-    code, dates, name=None, market=None, snapshots=None, sz_raw=None, cache_dir=None
-):
-    """计算单只ETF资金流；dates必须包含展示区间前一个交易日。"""
-    dates = [_date_str(d) for d in dates]#统一日期格式
-    share = get_etf_share(#获取每日份额，这一步调用第三模块学过的统一接口。如果是上交所ETF，就使用上交所份额数据；如果是深交所ETF，就使用深交所份额数据。
-        code, dates, market=market, snapshots=snapshots,
-        sz_raw=sz_raw, cache_dir=cache_dir,
+# ============================================================
+# 单只 ETF 资金流计算结果缓存
+# ============================================================
+
+def _flow_cache_path(code, cache_dir=None):
+    """返回单只 ETF 的资金流缓存路径。"""
+    code = _normalize_code(code)
+    return (
+        _cache_root(cache_dir)
+        / "etf_daily"
+        / f"{code}.pkl"
     )
-    nav = get_etf_nav(code, dates[0], dates[-1], cache_dir=cache_dir)#获取每日单位净值
-    df = pd.DataFrame({"Share": share})#把份额和净值合并
-    df["NAV"] = nav.reindex(df.index)#把份额和净值合并
-    df["Flow"] = df["Share"].diff() * df["NAV"] / 1e8#真正计算资金流的公式，diff() 是Pandas的一个函数，作用是计算当前行与上一行的差值；
-    df.index.name = "Date"#设置索引并返回
-    return df
+
+
+def _update_flow_cache(code, current, cache_dir=None):
+    """
+    将本轮份额、净值数据合并到单只 ETF 的资金流缓存。
+
+    缓存字段：
+        Share：基金份额
+        NAV：单位净值
+        Flow：每日资金流（亿元）
+
+    更新规则：
+        1. 首次运行：计算全部数据并缓存。
+        2. 新增交易日：只计算新增日期及其后一个交易日。
+        3. 份额或净值发生变化：重新计算受影响日期及其后一个交易日。
+        4. 公式版本变化：重新计算缓存中的全部历史数据。
+    """
+    code = _normalize_code(code)
+    path = _flow_cache_path(code, cache_dir)
+
+    current = current.copy()
+    current.index = pd.Index(
+        [_date_str(x) for x in current.index],
+        name="Date",
+    )
+    current = current[["Share", "NAV"]]
+    current["Share"] = pd.to_numeric(
+        current["Share"], errors="coerce"
+    )
+    current["NAV"] = pd.to_numeric(
+        current["NAV"], errors="coerce"
+    )
+    current = current[~current.index.duplicated(keep="last")]
+    current = current.sort_index()
+
+    cached = _read_cache(path)
+
+    # 检查缓存结构是否完整。
+    valid_cache = (
+        isinstance(cached, pd.DataFrame)
+        and {"Share", "NAV", "Flow"}.issubset(cached.columns)
+    )
+
+    if valid_cache:
+        cached = cached[["Share", "NAV", "Flow"]].copy()
+        cached.index = pd.Index(
+            [_date_str(x) for x in cached.index],
+            name="Date",
+        )
+        cached = cached[~cached.index.duplicated(keep="last")]
+        cached = cached.sort_index()
+
+        cached["Share"] = pd.to_numeric(
+            cached["Share"], errors="coerce"
+        )
+        cached["NAV"] = pd.to_numeric(
+            cached["NAV"], errors="coerce"
+        )
+        cached["Flow"] = pd.to_numeric(
+            cached["Flow"], errors="coerce"
+        )
+    else:
+        cached = None
+
+    # 首次运行，或者缓存结构不完整。
+    if cached is None:
+        merged = current.copy()
+        merged["Flow"] = (
+            merged["Share"].diff() * merged["NAV"] / 1e8
+        )
+        changed_dates = set(merged.index)
+
+        print(
+            f"[资金流缓存] {code}：首次计算 "
+            f"{len(merged)} 个交易日"
+        )
+
+    else:
+        old_version = cached.attrs.get("flow_cache_version", 0)
+
+        # 保留缓存中已有的历史数据，只更新本轮涉及的日期。
+        merged = cached.copy()
+
+        old = merged.reindex(current.index)
+
+        changed_mask = pd.Series(
+            ~current.index.isin(merged.index),
+            index=current.index,
+        )
+
+        for column in ("Share", "NAV"):
+            old_values = pd.to_numeric(
+                old[column], errors="coerce"
+            )
+            new_values = current[column]
+
+            same = (
+                old_values.eq(new_values)
+                | (old_values.isna() & new_values.isna())
+            )
+            changed_mask |= ~same
+
+        changed_dates = set(
+            current.index[changed_mask].tolist()
+        )
+
+        # 更新份额和净值。
+        merged.loc[current.index, ["Share", "NAV"]] = (
+            current[["Share", "NAV"]]
+        )
+
+        merged = merged.sort_index()
+
+        # 公式版本发生变化时，重算全部历史资金流。
+        if old_version != FLOW_CACHE_VERSION:
+            merged["Flow"] = (
+                merged["Share"].diff()
+                * merged["NAV"]
+                / 1e8
+            )
+
+            print(
+                f"[资金流缓存] {code}：计算公式版本变化，"
+                f"重新计算全部 {len(merged)} 个交易日"
+            )
+
+        elif changed_dates:
+            # 份额变化会影响当天和下一个交易日的资金流。
+            affected_dates = set(changed_dates)
+
+            all_dates = list(merged.index)
+            positions = {
+                date: i for i, date in enumerate(all_dates)
+            }
+
+            for date in changed_dates:
+                pos = positions.get(date)
+                if pos is not None and pos + 1 < len(all_dates):
+                    affected_dates.add(all_dates[pos + 1])
+
+            # 只更新受影响的资金流。
+            for date in affected_dates:
+                pos = positions.get(date)
+                if pos is None:
+                    continue
+
+                today_share = merged.iloc[pos]["Share"]
+                today_nav = merged.iloc[pos]["NAV"]
+
+                if pos == 0:
+                    previous_share = float("nan")
+                else:
+                    previous_share = merged.iloc[pos - 1]["Share"]
+
+                if (
+                    pd.notna(today_share)
+                    and pd.notna(previous_share)
+                    and pd.notna(today_nav)
+                ):
+                    flow = (
+                        (today_share - previous_share)
+                        * today_nav
+                        / 1e8
+                    )
+                else:
+                    flow = float("nan")
+
+                merged.at[date, "Flow"] = flow
+
+            print(
+                f"[资金流缓存] {code}：更新 "
+                f"{len(changed_dates)} 个变化日期，"
+                f"重新计算 {len(affected_dates)} 个日期"
+            )
+
+        else:
+            print(
+                f"[资金流缓存] {code}：历史数据全部命中，"
+                f"无需重新计算"
+            )
+
+    merged.index.name = "Date"
+    merged = merged[["Share", "NAV", "Flow"]]
+    merged.attrs["flow_cache_version"] = FLOW_CACHE_VERSION
+
+    # 原子写入，避免程序中断造成缓存文件损坏。
+    _write_cache(path, merged)
+
+    return merged
+
+
+
+def calc_etf_flow(
+    code,
+    dates,
+    name=None,
+    market=None,
+    snapshots=None,
+    sz_raw=None,
+    cache_dir=None,
+):
+    """
+    计算单只 ETF 资金流，并使用本地计算结果缓存。
+
+    dates 必须包含展示区间前一个交易日，
+    用于计算第一个展示日的份额变化。
+
+    返回：
+        DataFrame，包含 Share、NAV、Flow 三列。
+    """
+    code = _normalize_code(code)
+    dates = [_date_str(d) for d in dates]
+
+    if not dates:
+        raise ValueError("dates 不能为空")
+
+    # 获取份额数据。
+    share = get_etf_share(
+        code,
+        dates,
+        market=market,
+        snapshots=snapshots,
+        sz_raw=sz_raw,
+        cache_dir=cache_dir,
+    )
+
+    # 获取单位净值。
+    nav = get_etf_nav(
+        code,
+        dates[0],
+        dates[-1],
+        cache_dir=cache_dir,
+    )
+
+    # 整理本轮份额和净值数据。
+    current = pd.DataFrame({
+        "Share": share,
+        "NAV": nav.reindex(share.index),
+    })
+
+    current.index.name = "Date"
+
+    # 合并并更新单只 ETF 的资金流计算缓存。
+    result = _update_flow_cache(
+        code,
+        current,
+        cache_dir=cache_dir,
+    )
+
+    # 只返回本轮请求的日期范围。
+    result = result.reindex(dates)
+    result.index.name = "Date"
+
+    return result
+
 
 
 def get_flow_board(#是一个总调度函数，它自己不负责具体的资金流公式，而是组织数据获取和计算工作
