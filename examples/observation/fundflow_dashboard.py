@@ -348,6 +348,15 @@ def make_flow_figure(series, height=360, show_legend=False):
         row=2,
         col=1,
     )
+    # --------------------------------------------------------
+# 锁定纵轴：允许横向缩放，禁止纵向缩放和平移。
+# Y轴始终显示当前筛选日期范围内的完整数据。
+# --------------------------------------------------------
+
+    fig.update_yaxes(
+    fixedrange=True,
+    autorange=True,
+)
 
     # 子图标题。
     fig.update_annotations(
