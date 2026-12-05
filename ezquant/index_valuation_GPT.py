@@ -938,10 +938,13 @@ def get_index_valuation(
     for metric in ("PE", "PB"):
 
         history = get_index_valuation_history(
-            code,
-            metric=metric,
-            years=years,
-        )
+    code,
+    metric=metric,
+    years=years,
+    timeout=timeout,
+    force_refresh=force_refresh,
+    allow_stale=allow_stale,
+)
 
         stats = _calculate_valuation_stats(history)
 
