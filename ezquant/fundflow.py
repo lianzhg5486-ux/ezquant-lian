@@ -369,112 +369,298 @@ def get_share_sh(code, dates, snapshots=None):#从全市场快照中提取某只
 # 深交所份额：区间一次请求，多只 ETF 复用
 # ============================================================
 
-def get_share_sz_raw(dates, cache_dir=None):#传入需要的日期范围，返回深交所 ETF 份额原始数据
+def get_share_sz_raw(dates, cache_dir=None):
     """
-    获取深交所ETF区间份额数据。
+    获取深交所ETF份额数据，按自然月缓存。
 
-    不再把多年日期一次性传给接口，而是按自然月分段请求并缓存。
-    这样可以规避长区间请求返回空数据或响应不完整的问题。
+    缓存规则：
+    1. 每个自然月使用一个 YYYY-MM.pkl 文件。
+    2. 历史月份只有在缓存覆盖本次需要的全部交易日时才复用。
+    3. 缓存缺少所需日期时，重新请求该自然月数据。
+    4. 当前月份每次运行都尝试刷新。
+    5. 刷新失败时，只有旧缓存覆盖本次所需日期，才允许兜底。
+    6. 只将字段完整、日期覆盖合格的数据写入缓存。
     """
     ak = _get_akshare()
-    dates = [_date_str(d) for d in dates]
+
+    # ---------- 1. 整理日期 ----------
+    if dates is None:
+        raise ValueError("深交所份额查询日期不能为空")
+
+    dates = sorted({
+        _date_str(d)
+        for d in dates
+    })
+
+    if not dates:
+        raise ValueError("深交所份额查询日期不能为空")
+
     start = pd.Timestamp(dates[0]).normalize()
     end = pd.Timestamp(dates[-1]).normalize()
-    root = _cache_root(cache_dir) / "szse_monthly"
 
-    frames = []#创建用于保存结果的容器
+    root = _cache_root(cache_dir) / "szse_monthly"
+    root.mkdir(parents=True, exist_ok=True)
+
+    frames = []
     failed_months = []
 
-    months = pd.period_range(start=start, end=end, freq="M")#把日期区间拆成自然月
-    for period in months:#逐月确定实际请求日期
-        month_start = max(start, period.start_time.normalize())
-        month_end = min(end, period.end_time.normalize())
-        start_s = month_start.strftime("%Y%m%d")
-        end_s = month_end.strftime("%Y%m%d")
-        cache_path = root / f"{period}.pkl"#检查月度缓存
+    # ---------- 2. 数据标准化 ----------
+    required = {"基金代码", "日期", "基金份额"}
 
-        # 已结束月份使用缓存；当前自然月强制刷新，避免月中缓存过期。
-        is_current_month = period == pd.Timestamp.today().to_period("M")
-        cached = _read_cache(cache_path)
-        if not is_current_month and cached is not None and not cached.empty:
-            frames.append(cached)
+    def normalize_data(data):
+        if data is None or not isinstance(data, pd.DataFrame):
+            return pd.DataFrame(columns=list(required))
+
+        if data.empty or not required.issubset(data.columns):
+            return pd.DataFrame(columns=list(required))
+
+        result = data.copy()
+
+        result["基金代码"] = (
+            result["基金代码"]
+            .astype(str)
+            .str.replace(r"\.0$", "", regex=True)
+            .str.strip()
+            .str.zfill(6)
+        )
+
+        result["日期"] = pd.to_datetime(
+            result["日期"], errors="coerce"
+        ).dt.strftime("%Y-%m-%d")
+
+        result["基金份额"] = pd.to_numeric(
+            result["基金份额"], errors="coerce"
+        )
+
+        result = result.dropna(
+            subset=["日期", "基金份额"]
+        )
+
+        result = result[
+            result["基金代码"].str.fullmatch(r"\d{6}", na=False)
+        ]
+
+        result = result.drop_duplicates(
+            subset=["基金代码", "日期"],
+            keep="last",
+        )
+
+        return result.sort_values(
+            ["日期", "基金代码"]
+        ).reset_index(drop=True)
+
+    def covers_dates(data, expected_dates):
+        """检查数据是否覆盖本次需要的全部交易日。"""
+        if data is None or data.empty:
+            return False
+
+        available_dates = set(data["日期"].dropna().astype(str))
+        missing_dates = [
+            d for d in expected_dates
+            if d not in available_dates
+        ]
+
+        return not missing_dates
+
+    # ---------- 3. 按自然月读取或更新 ----------
+    months = pd.period_range(
+        start=start,
+        end=end,
+        freq="M",
+    )
+
+    today = pd.Timestamp.today().normalize()
+    current_month = today.to_period("M")
+
+    for period in months:
+        # 本次查询在这个月份实际需要的交易日。
+        expected_dates = [
+            d for d in dates
+            if pd.Timestamp(d).to_period("M") == period
+        ]
+
+        if not expected_dates:
             continue
+
+        cache_path = root / f"{period}.pkl"
+
+        # 读取并标准化旧缓存。
+        cached = normalize_data(
+            _read_cache(cache_path)
+        )
+
+        cache_complete = covers_dates(
+            cached,
+            expected_dates,
+        )
+
+        is_current_month = period == current_month
+
+        # 历史月份：缓存覆盖全部所需日期，直接复用。
+        # 当前月份：始终尝试刷新。
+        if (
+            not is_current_month
+            and cache_complete
+        ):
+            frames.append(cached)
+            print(
+                f"[资金流] 深交所份额 {period}："
+                f"使用缓存，覆盖本次所需 "
+                f"{len(expected_dates)} 个交易日"
+            )
+            continue
+
+        # 缓存不完整时，重新请求完整自然月。
+        # 当前月份只请求到今天，避免请求未来日期。
+        request_start = period.start_time.normalize()
+        request_end = min(
+            period.end_time.normalize(),
+            today,
+        )
+
+        start_s = request_start.strftime("%Y%m%d")
+        end_s = request_end.strftime("%Y%m%d")
 
         raw = None
         last_error = None
+
         for attempt in range(1, 4):
             try:
-                # 每次只请求一个自然月，避免多年区间一次性请求。
-                raw = ak.fund_scale_daily_szse(#调用深交所份额接口，fund_scale_daily_szse它获取指定日期区间内深交所 ETF 的份额数据
+                response = ak.fund_scale_daily_szse(
                     start_date=start_s,
                     end_date=end_s,
                     symbol="ETF",
                 )
-                if raw is None or raw.empty:
+
+                if response is None or response.empty:
                     raise ValueError("接口返回空数据")
-                required = {"基金代码", "日期", "基金份额"}#请求成功后，程序会检查，缺少任何一个字段，都无法完成后续计算
-                missing = required.difference(raw.columns)
+
+                missing = required.difference(response.columns)
                 if missing:
-                    raise ValueError(f"接口缺少字段：{sorted(missing)}")
+                    raise ValueError(
+                        f"接口缺少字段：{sorted(missing)}"
+                    )
+
+                normalized = normalize_data(response)
+
+                if normalized.empty:
+                    raise ValueError("接口数据标准化后为空")
+
+                # 不完整的数据不能覆盖已有缓存。
+                missing_dates = [
+                    d for d in expected_dates
+                    if d not in set(normalized["日期"])
+                ]
+
+                if missing_dates:
+                    raise ValueError(
+                        "接口返回数据缺少本次需要的日期："
+                        + ", ".join(missing_dates[:10])
+                    )
+
+                raw = normalized
                 break
+
             except Exception as exc:
                 last_error = exc
-                raw = None
+
                 if attempt < 3:
                     wait = (2, 5)[attempt - 1]
+
                     print(
-                        f"[资金流] 深交所份额 {period} 第{attempt}次请求失败："
-                        f"{exc}；{wait}秒后重试"
+                        f"[资金流] 深交所份额 {period} "
+                        f"第{attempt}次请求失败：{exc}；"
+                        f"{wait}秒后重试"
                     )
                     time.sleep(wait)
 
-        if raw is None or raw.empty:
-            failed_months.append((str(period), last_error))
-            print(f"[资金流] 深交所份额 {period} 最终获取失败：{last_error}")
+        # ---------- 4. 请求成功：写入完整月缓存 ----------
+        if raw is not None and not raw.empty:
+            _write_cache(cache_path, raw)
+            frames.append(raw)
+
+            print(
+                f"[资金流] 深交所份额 {period}："
+                f"更新成功，获取 {len(raw)} 行，"
+                f"已写入月缓存"
+            )
+
+            time.sleep(0.3)
             continue
 
-        raw = raw.copy()#清洗深交所返回的数据
-        raw["基金代码"] = (
-            raw["基金代码"].astype(str)
-            .str.replace(r"\.0$", "", regex=True)
-            .str.zfill(6)
+        # ---------- 5. 请求失败：检查旧缓存能否兜底 ----------
+        if cache_complete:
+            frames.append(cached)
+
+            print(
+                f"[资金流] 深交所份额 {period}："
+                f"刷新失败，使用已有缓存兜底。"
+                f"本次请求错误：{last_error}"
+            )
+        else:
+            missing_dates = [
+                d for d in expected_dates
+                if d not in set(cached["日期"])
+            ]
+
+            failed_months.append(
+                (str(period), last_error, missing_dates)
+            )
+
+            print(
+                f"[资金流] 深交所份额 {period}："
+                f"刷新失败且缓存不完整，"
+                f"缺少日期：{', '.join(missing_dates[:10])}"
+            )
+
+    # ---------- 6. 检查月份是否全部成功 ----------
+    if failed_months:
+        details = []
+
+        for month, error, missing_dates in failed_months:
+            details.append(
+                f"{month}：{error}；"
+                f"缺少日期：{', '.join(missing_dates[:10])}"
+            )
+
+        raise RuntimeError(
+            "深交所份额数据存在未获取成功的月份，"
+            "为避免使用不完整数据，本次停止计算："
+            + " | ".join(details)
         )
-        raw["日期"] = pd.to_datetime(
-            raw["日期"], errors="coerce"
-        ).dt.strftime("%Y-%m-%d")
-        raw = raw.dropna(subset=["日期"])
-        if raw.empty:
-            failed_months.append((str(period), "数据日期字段无法解析"))
-            continue
-
-        _write_cache(cache_path, raw)
-        frames.append(raw)
-        print(f"[资金流] 深交所份额 {period}：获取 {len(raw)} 行并已缓存")
-
-        # 月份之间留出短间隔，降低连续请求压力。
-        time.sleep(0.3)
 
     if not frames:
-        detail = "；".join(f"{m}: {e}" for m, e in failed_months[:5])
-        raise ValueError(
-            "深交所份额接口分月请求后仍未取得有效数据。"
-            + (f"失败月份：{detail}" if detail else "")
-        )
+        raise ValueError("深交所份额接口没有取得有效数据")
 
-    result = pd.concat(frames, ignore_index=True)#把所有月份的数据合并
-    result = result.drop_duplicates(
-        subset=["基金代码", "日期"], keep="last"
+    # ---------- 7. 合并并返回 ----------
+    result = pd.concat(
+        frames,
+        ignore_index=True,
     )
-    result = result.sort_values(["日期", "基金代码"]).reset_index(drop=True)
 
-    if failed_months:
-        months_text = ", ".join(month for month, _ in failed_months)
+    result = normalize_data(result)
+
+    # 只保留本次查询需要的日期。
+    result = result[
+        result["日期"].isin(dates)
+    ].copy()
+
+    # 再次检查合并结果，防止某个月数据遗漏。
+    available_dates = set(result["日期"])
+    missing_dates = [
+        d for d in dates
+        if d not in available_dates
+    ]
+
+    if missing_dates:
         raise RuntimeError(
-            "深交所份额数据存在未获取成功的月份："
-            f"{months_text}。已成功月份已缓存；请稍后重新运行补抓失败月份。"
+            "深交所份额数据合并后仍缺少交易日："
+            + ", ".join(missing_dates[:20])
         )
 
-    return result
+    return result.sort_values(
+        ["日期", "基金代码"]
+    ).reset_index(drop=True)
 
 
 
@@ -510,38 +696,195 @@ def get_etf_share(code, dates, market=None, snapshots=None, sz_raw=None, cache_d
 # 单位净值：按 ETF + 区间缓存
 # ============================================================
 
-def get_etf_nav(code, start, end, cache_dir=None):#获取ETF每天的单位净值
-    ak = _get_akshare()#准备数据获取工具和参数，获取AkShare数据接口
-    code = _normalize_code(code)#把ETF代码规范化为六位数字
-    start_s, end_s = _date_str(start), _date_str(end)#统一开始日期和结束日期格式
-    path = _cache_root(cache_dir) / "nav" / f"{code}_{start_s}_{end_s}.pkl"#检查缓存
-    cached = _read_cache(path)
-    if cached is not None and not cached.empty:
-        return cached.rename("单位净值")
 
-    try:#从AkShare获取净值：fund_exchange_nav_hist_em()，获取指定ETF在指定日期区间内的历史单位净值
-        raw = ak.fund_exchange_nav_hist_em(
-            fund=code,
-            start_date=_date_str(start, compact=True),
-            end_date=_date_str(end, compact=True),
+def get_etf_nav(code, start, end, cache_dir=None):
+    """
+    NAV 增量缓存：
+    1. 每只 ETF 使用一个独立缓存文件。
+    2. 自动合并旧版区间缓存。
+    3. 缺少历史前段或新增后段时，只请求缺失区间。
+    4. 已有数据覆盖请求区间时，刷新末尾7个自然日。
+    """
+    ak = _get_akshare()
+    code = _normalize_code(code)
+
+    start_date = pd.Timestamp(start).normalize()
+    end_date = pd.Timestamp(end).normalize()
+
+    if start_date > end_date:
+        raise ValueError("NAV开始日期不能晚于结束日期")
+
+    start_s = _date_str(start_date)
+    end_s = _date_str(end_date)
+
+    nav_root = _cache_root(cache_dir) / "nav"
+    cache_path = nav_root / f"{code}.pkl"
+
+    def normalize_series(data):
+        if data is None or len(data) == 0:
+            return pd.Series(dtype=float, name="单位净值")
+
+        if isinstance(data, pd.DataFrame):
+            if "单位净值" not in data.columns:
+                return pd.Series(dtype=float, name="单位净值")
+            data = data["单位净值"]
+
+        result = data.copy()
+        result.index = pd.to_datetime(
+            result.index, errors="coerce"
         )
-    except Exception as exc:
-        raise RuntimeError(f"获取基金 {code} 单位净值失败：{exc}") from exc
+        result = result[~result.index.isna()]
+        result.index = result.index.strftime("%Y-%m-%d")
+        result = pd.to_numeric(result, errors="coerce")
+        result = result[~result.index.duplicated(keep="last")]
+        result = result.sort_index()
+        result.name = "单位净值"
+        return result
 
-    if raw is None or raw.empty:#清洗原始数据
-        print(f"[资金流] {code} 净值接口返回空数据，本次不缓存")
-        return pd.Series(dtype=float, name="单位净值")
-    raw = raw.copy()
-    raw["净值日期"] = pd.to_datetime(raw["净值日期"], errors="coerce").dt.strftime("%Y-%m-%d")
-    raw["单位净值"] = pd.to_numeric(raw["单位净值"], errors="coerce")
-    raw = raw.dropna(subset=["净值日期"])
-    series = (#整理成Series并缓存
-        raw.drop_duplicates("净值日期", keep="last")
-        .set_index("净值日期")["单位净值"].sort_index()
+    # 读取新版单文件缓存。
+    cached = normalize_series(_read_cache(cache_path))
+
+    # 兼容旧版：自动读取 code_start_end.pkl。
+    legacy_files = sorted(
+        nav_root.glob(f"{code}_*_*.pkl")
     )
-    if not series.empty:#如果数据不为空，就写入缓存，然后返回净值序列
-        _write_cache(path, series)
-    return series.rename("单位净值")
+
+    legacy_series = []
+    for old_path in legacy_files:
+        old_data = normalize_series(_read_cache(old_path))
+        if not old_data.empty:
+            legacy_series.append(old_data)
+
+    if legacy_series:
+        cached = pd.concat(
+            [cached] + legacy_series
+        )
+        cached = cached[
+            ~cached.index.duplicated(keep="last")
+        ].sort_index()
+
+    # 确定本次真正需要请求的日期区间。
+    request_ranges = []
+
+    if cached.empty:
+        request_ranges.append((start_date, end_date))
+    else:
+        cached_start = pd.Timestamp(cached.index.min())
+        cached_end = pd.Timestamp(cached.index.max())
+
+        # 请求区间与已有缓存完全不重叠。
+        if end_date < cached_start or start_date > cached_end:
+            request_ranges.append((start_date, end_date))
+        else:
+            # 缓存缺少历史前段。
+            if start_date < cached_start:
+                left_end = min(
+                    end_date,
+                    cached_start + pd.Timedelta(days=7)
+                )
+                request_ranges.append((start_date, left_end))
+
+            # 缓存缺少最新后段，向前重叠7天。
+            if end_date > cached_end:
+                right_start = max(
+                    start_date,
+                    cached_end - pd.Timedelta(days=7)
+                )
+                request_ranges.append((right_start, end_date))
+
+            # 缓存已覆盖整个区间，只刷新最后7天。
+            if not request_ranges:
+                refresh_start = max(
+                    start_date,
+                    end_date - pd.Timedelta(days=7)
+                )
+                request_ranges.append((refresh_start, end_date))
+
+    # 只请求需要更新的区间。
+    new_series = []
+
+    for request_start, request_end in request_ranges:
+        try:
+            raw = ak.fund_exchange_nav_hist_em(
+                fund=code,
+                start_date=_date_str(
+                    request_start, compact=True
+                ),
+                end_date=_date_str(
+                    request_end, compact=True
+                ),
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"获取基金 {code} 单位净值失败：{exc}"
+            ) from exc
+
+        if raw is None or raw.empty:
+            print(
+                f"[资金流] {code} 净值接口返回空数据："
+                f"{request_start:%Y-%m-%d} 至 "
+                f"{request_end:%Y-%m-%d}"
+            )
+            continue
+
+        required = {"净值日期", "单位净值"}
+        missing = required.difference(raw.columns)
+
+        if missing:
+            raise ValueError(
+                f"{code} 净值接口缺少字段：{sorted(missing)}"
+            )
+
+        raw = raw.copy()
+        raw["净值日期"] = pd.to_datetime(
+            raw["净值日期"], errors="coerce"
+        ).dt.strftime("%Y-%m-%d")
+
+        raw["单位净值"] = pd.to_numeric(
+            raw["单位净值"], errors="coerce"
+        )
+
+        raw = raw.dropna(subset=["净值日期"])
+
+        series = (
+            raw.drop_duplicates("净值日期", keep="last")
+            .set_index("净值日期")["单位净值"]
+            .sort_index()
+        )
+
+        if not series.empty:
+            new_series.append(series)
+
+        print(
+            f"[资金流] {code} NAV更新："
+            f"{request_start:%Y-%m-%d} 至 "
+            f"{request_end:%Y-%m-%d}，"
+            f"获取 {len(series)} 条"
+        )
+
+    # 合并旧缓存和新数据，新数据优先。
+    if new_series:
+        cached = pd.concat(
+            [cached] + new_series
+        )
+        cached = cached[
+            ~cached.index.duplicated(keep="last")
+        ].sort_index()
+
+    if not cached.empty:
+        cached.name = "单位净值"
+
+        # 统一保存到每只ETF一个文件。
+        _write_cache(cache_path, cached)
+
+    # 只返回本次要求的日期范围。
+    result = cached.loc[
+        (cached.index >= start_s)
+        & (cached.index <= end_s)
+    ].copy()
+
+    return result.rename("单位净值")
+
 
 
 # ============================================================
