@@ -9,19 +9,19 @@
 本程序只采集一次37只ETF明细，再由明细生成分类汇总。
 """
 
-import sys
-from pathlib import Path
+import sys#导入工具与确定项目根目录
+from pathlib import Path#pathlib 是Python自带的路径处理工具
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT))#这几行代码的主要目的只有一个：让Python知道项目根目录在哪里，从而能够正确导入项目里的 ezquant 包
 
-import matplotlib
+import matplotlib#导入绘图和数据处理工具
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from ezquant.fundflow import (
+from ezquant.fundflow import (#导入资金流函数，从 ezquant.fundflow 这个文件中，把 get_flow_board 函数导入当前程序
     ALL_FLOW_ETF_POOL,
     FLOW_ETF_POOLS,
     DEFAULT_START,
@@ -30,17 +30,18 @@ from ezquant.fundflow import (
     format_flow_board,
 )
 
+#到这里，程序还没有开始获取ETF数据，也没有绘制图表。它只是完成了运行环境准备和工具导入
 
-def _prepare_matplotlib():
-    plt.rcParams["font.sans-serif"] = [
-        "Microsoft YaHei", "SimHei", "Arial Unicode MS", "DejaVu Sans"
+def _prepare_matplotlib():#绘图环境配置，带单个下划线，通常表示这是模块内部使用的辅助函数
+    plt.rcParams["font.sans-serif"] = [#设置Matplotlib的绘图参数
+        "Microsoft YaHei", "SimHei", "Arial Unicode MS", "DejaVu Sans"#设置中文字体
     ]
-    plt.rcParams["axes.unicode_minus"] = False
-    plt.rcParams["figure.dpi"] = 130
-    plt.rcParams["savefig.dpi"] = 180
+    plt.rcParams["axes.unicode_minus"] = False#设置负号正常显示
+    plt.rcParams["figure.dpi"] = 130#设置图表分辨率
+    plt.rcParams["savefig.dpi"] = 180#设置图表分辨率
 
 
-def _draw_flow_pair(fig, spec, series, title, show_year_labels=True):
+def _draw_flow_pair(fig, spec, series, title, show_year_labels=True):#核心绘图函数
     """在一个GridSpec格子内绘制累计曲线+日度正负柱状图。"""
     sub = spec.subgridspec(2, 1, height_ratios=[2.0, 1.0], hspace=0.035)
     ax_cum = fig.add_subplot(sub[0])
