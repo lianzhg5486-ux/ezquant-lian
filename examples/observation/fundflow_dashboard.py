@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import pandas as pd
+import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
@@ -24,6 +25,11 @@ from ezquant.fundflow import (
     build_flow_category_board,
 )
 
+from ezquant.index_valuation_GPT import (
+    get_all_index_valuations,
+    get_index_valuation_history,
+    INDEX_POOL,
+)
 
 # ============================================================
 # 页面配置
@@ -399,62 +405,59 @@ def render_flow_chart(title, series, height=360, show_legend=False):
 # 页面标题
 # ============================================================
 
-st.title("📈 宽基 ETF 资金流看板")
+st.title("📈 宽基 ETF 研究看板")
 
-st.caption(
-    "37 只宽基 ETF · 8 个指数 · "
-    "资金流估算单位：亿元"
-)
+tab_flow, tab_val = st.tabs(["💰 资金流", "📊 指数估值"])
 
 
 # ============================================================
-# 左侧边栏
+# 左侧边栏+ 资金流内容（全部放进第一个 Tab）
 # ============================================================
+with tab_flow:
+    with st.sidebar:
 
-with st.sidebar:
+        st.header("⚙️ 数据与筛选")
 
-    st.header("⚙️ 数据与筛选")
+        if st.button(
+            "🔄 更新资金流数据",
+            type="primary",
+            use_container_width=True,
+        ):
+            try:
+                with st.spinner("正在更新历史资金流数据，请稍候……"):
+                    detail, _ = save_latest_data()
 
-    if st.button(
-        "🔄 更新资金流数据",
-        type="primary",
-        use_container_width=True,
-    ):
-        try:
-            with st.spinner("正在更新历史资金流数据，请稍候……"):
-                detail, _ = save_latest_data()
+                cached_load.clear()
 
-            cached_load.clear()
+                st.success(
+                    f"更新完成，数据截至 "
+                    f"{detail.index.max():%Y-%m-%d}"
+                )
 
-            st.success(
-                f"更新完成，数据截至 "
-                f"{detail.index.max():%Y-%m-%d}"
-            )
+                st.rerun()
 
-            st.rerun()
+            except Exception as exc:
+                st.error(f"数据更新失败：{exc}")
+                st.exception(exc)
 
-        except Exception as exc:
-            st.error(f"数据更新失败：{exc}")
-            st.exception(exc)
+        st.caption(
+            "复用本地历史缓存；当前月份和缺失数据会重新获取。"
+        )
 
-    st.caption(
-        "复用本地历史缓存；当前月份和缺失数据会重新获取。"
-    )
+        st.divider()
 
-    st.divider()
+        # 总览 + 7个 ETF 分类。
+        st.subheader("ETF 分类")
 
-    # 总览 + 7个 ETF 分类。
-    st.subheader("ETF 分类")
+        selected_group = st.selectbox(
+            "选择页面",
+            options=["总览"] + list(ETF_GROUPS.keys()),
+            index=0,
+        )
 
-    selected_group = st.selectbox(
-        "选择页面",
-        options=["总览"] + list(ETF_GROUPS.keys()),
-        index=0,
-    )
+        st.divider()
 
-    st.divider()
-
-    st.subheader("日期范围")
+        st.subheader("日期范围")
 
 
 # ============================================================
@@ -719,3 +722,141 @@ st.caption(
     " × 当日单位净值 ÷ 1e8。"
     "该指标为估算值，不等同于交易所公布的官方净申赎金额。"
 )
+with tab_val:
+    st.subheader("八大宽基指数估值")
+
+    force_refresh = st.button("🔄 刷新估值数据", use_container_width=True)
+
+    @st.cache_data(show_spinner="正在加载指数估值...", ttl=3600)
+    def load_valuations(force: bool = False):
+        return get_all_index_valuations(force_refresh=force)
+
+    try:
+        df_val = load_valuations(force_refresh)
+    except Exception as e:
+        st.error(f"获取估值数据失败：{e}")
+        st.stop()
+
+    if df_val is None or df_val.empty:
+        st.warning("暂无估值数据，请点击刷新。")
+        st.stop()
+
+    # 最新估值表格
+    st.markdown("### 最新估值一览")
+    show_cols = [c for c in ["name", "PE", "PE_percentile", "PE_avg", "PB", "PB_percentile", "PB_avg", "valuation_date"] if c in df_val.columns]
+    
+    st.dataframe(
+        df_val[show_cols].style.format({
+            "PE": "{:.2f}",
+            "PB": "{:.2f}",
+            "PE_percentile": "{:.1f}",
+            "PB_percentile": "{:.1f}",
+            "PE_avg": "{:.2f}",
+            "PB_avg": "{:.2f}",
+        }, na_rep="—"),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.divider()
+
+    # 单指数历史走势
+    # ---------- 单指数历史走势（PE / PB 分开 + 分位线） ----------
+    st.markdown("### 单指数历史 PE / PB")
+
+    selected_index = st.selectbox(
+        "选择指数",
+        options=list(INDEX_POOL.keys()),
+        index=0,
+    )
+
+    try:
+        pe_hist = get_index_valuation_history(selected_index, metric="PE")
+        pb_hist = get_index_valuation_history(selected_index, metric="PB")
+    except Exception as e:
+        st.error(f"获取 {selected_index} 历史数据失败：{e}")
+        st.stop()
+
+    def make_valuation_chart(hist, title, color, y_title):
+        """画单指标历史图，并加上 P25 / P75 虚线"""
+        if hist is None or hist.empty:
+            return None
+
+        hist = hist.copy()
+        hist["date"] = pd.to_datetime(hist["date"])
+        hist["value"] = pd.to_numeric(hist["value"], errors="coerce")
+        hist = hist.dropna(subset=["date", "value"]).sort_values("date")
+
+        if hist.empty:
+            return None
+
+        values = hist["value"].values
+        p25 = float(np.percentile(values, 25))
+        p75 = float(np.percentile(values, 75))
+        current = float(values[-1])
+
+        fig = go.Figure()
+
+        # 主曲线
+        fig.add_trace(
+            go.Scatter(
+                x=hist["date"],
+                y=hist["value"],
+                name=y_title,
+                line=dict(color=color, width=2),
+                hovertemplate="%{x|%Y-%m-%d}<br>%{y:.2f}<extra></extra>",
+            )
+        )
+
+        # P25 虚线
+        fig.add_hline(
+            y=p25,
+            line_dash="dash",
+            line_color="rgba(255,255,255,0.45)",
+            annotation_text=f"P25: {p25:.2f}",
+            annotation_position="bottom right",
+        )
+
+        # P75 虚线
+        fig.add_hline(
+            y=p75,
+            line_dash="dash",
+            line_color="rgba(255,255,255,0.45)",
+            annotation_text=f"P75: {p75:.2f}",
+            annotation_position="top right",
+        )
+
+        fig.update_layout(
+            title=f"{title}（当前 {current:.2f}）",
+            height=380,
+            margin=dict(l=40, r=40, t=50, b=40),
+            hovermode="x unified",
+            yaxis_title=y_title,
+            showlegend=False,
+        )
+
+        return fig
+
+    # PE 图
+    pe_fig = make_valuation_chart(
+        pe_hist,
+        title=f"{selected_index} PE 历史",
+        color="#E53935",
+        y_title="PE",
+    )
+    if pe_fig:
+        st.plotly_chart(pe_fig, use_container_width=True)
+    else:
+        st.warning("PE 历史数据为空")
+
+    # PB 图
+    pb_fig = make_valuation_chart(
+        pb_hist,
+        title=f"{selected_index} PB 历史",
+        color="#2563EB",
+        y_title="PB",
+    )
+    if pb_fig:
+        st.plotly_chart(pb_fig, use_container_width=True)
+    else:
+        st.warning("PB 历史数据为空")
