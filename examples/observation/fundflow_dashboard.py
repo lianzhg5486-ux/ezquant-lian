@@ -774,49 +774,82 @@ with tab_val:
         st.stop()
 
 
-    # 最新估值表格
+    # ============================================================
+    # 最新估值表格（中文表头）
+    # ============================================================
     st.markdown("### 最新估值一览")
-    show_cols = [c for c in ["name", "PE", "PE_percentile", "PE_avg", "PB", "PB_percentile", "PB_avg", "valuation_date"] if c in df_val.columns]
+
+    COLUMN_CN = {
+        "name": "指数名称",
+        "PE": "PE",
+        "PE_percentile": "PE百分位(%)",
+        "PE_avg": "PE均值",
+        "PB": "PB",
+        "PB_percentile": "PB百分位(%)",
+        "PB_avg": "PB均值",
+        "valuation_date": "估值日期",
+    }
+
+    show_cols = [
+        c for c in [
+            "name", "PE", "PE_percentile", "PE_avg",
+            "PB", "PB_percentile", "PB_avg", "valuation_date",
+        ]
+        if c in df_val.columns
+    ]
+
+    display_df = df_val[show_cols].rename(columns=COLUMN_CN)
+
+    format_map = {}
+    for col, fmt in {
+        "PE": "{:.2f}",
+        "PB": "{:.2f}",
+        "PE百分位(%)": "{:.1f}",
+        "PB百分位(%)": "{:.1f}",
+        "PE均值": "{:.2f}",
+        "PB均值": "{:.2f}",
+    }.items():
+        if col in display_df.columns:
+            format_map[col] = fmt
 
     st.dataframe(
-        df_val[show_cols].style.format({
-            "PE": "{:.2f}",
-            "PB": "{:.2f}",
-            "PE_percentile": "{:.1f}",
-            "PB_percentile": "{:.1f}",
-            "PE_avg": "{:.2f}",
-            "PB_avg": "{:.2f}",
-        }, na_rep="—"),
+        display_df.style.format(format_map, na_rep="—"),
         use_container_width=True,
         hide_index=True,
     )
 
     st.divider()
 
-    # 单指数历史走势
-    # ---------- 单指数历史走势（PE / PB 分开 + 分位线） ----------
-    st.markdown("### 单指数历史 PE / PB")
+    # ============================================================
+    # 八大指数历史 PE / PB（2 列布局，左 PE 右 PB）
+    # ============================================================
+    st.markdown("### 八大指数历史 PE / PB")
 
-    selected_index = st.selectbox(
-        "选择指数",
-        options=list(INDEX_POOL.keys()),
-        index=0,
-    )
+    # 与资金流图表一致的交互配置
+    PLOTLY_CONFIG = {
+        "displaylogo": False,
+        "displayModeBar": "hover",
+        "responsive": True,
+        "scrollZoom": True,       # 鼠标滚轮只缩放横轴
+        "doubleClick": "reset",   # 双击恢复
+        "modeBarButtonsToRemove": [
+            "zoomIn2d",
+            "zoomOut2d",
+        ],
+    }
 
-    try:
-        pe_hist = get_index_valuation_history(selected_index, metric="PE")
-        pb_hist = get_index_valuation_history(selected_index, metric="PB")
-    except Exception as e:
-        st.error(f"获取 {selected_index} 历史数据失败：{e}")
-        st.stop()
-
-    def make_valuation_chart(hist, title, color, y_title):
-        """画单指标历史图，并加上 P25 / P75 虚线"""
+    def make_valuation_chart(hist, title, color, y_title, height=300):
+        """
+        估值历史图（样式与资金流一致）：
+        - 白底、浅灰网格、微软雅黑
+        - 主曲线 + P25/P75 虚线
+        - 滚轮只缩放横轴，纵轴锁定
+        """
         if hist is None or hist.empty:
             return None
 
         hist = hist.copy()
-        hist["date"] = pd.to_datetime(hist["date"])
+        hist["date"] = pd.to_datetime(hist["date"], errors="coerce")
         hist["value"] = pd.to_numeric(hist["value"], errors="coerce")
         hist = hist.dropna(subset=["date", "value"]).sort_values("date")
 
@@ -830,66 +863,138 @@ with tab_val:
 
         fig = go.Figure()
 
-        # 主曲线
         fig.add_trace(
             go.Scatter(
                 x=hist["date"],
                 y=hist["value"],
+                mode="lines",
                 name=y_title,
-                line=dict(color=color, width=2),
-                hovertemplate="%{x|%Y-%m-%d}<br>%{y:.2f}<extra></extra>",
+                line=dict(color=color, width=2.2),
+                hovertemplate=(
+                    "%{x|%Y-%m-%d}"
+                    f"<br>{y_title}：%{{y:.2f}}"
+                    "<extra></extra>"
+                ),
             )
         )
 
-        # P25 虚线
         fig.add_hline(
             y=p25,
             line_dash="dash",
-            line_color="rgba(255,255,255,0.45)",
+            line_color="rgba(102, 112, 133, 0.65)",
+            line_width=1.2,
             annotation_text=f"P25: {p25:.2f}",
             annotation_position="bottom right",
+            annotation_font=dict(size=10, color="#667085"),
         )
-
-        # P75 虚线
         fig.add_hline(
             y=p75,
             line_dash="dash",
-            line_color="rgba(255,255,255,0.45)",
+            line_color="rgba(102, 112, 133, 0.65)",
+            line_width=1.2,
             annotation_text=f"P75: {p75:.2f}",
             annotation_position="top right",
+            annotation_font=dict(size=10, color="#667085"),
         )
 
         fig.update_layout(
-            title=f"{title}（当前 {current:.2f}）",
-            height=380,
-            margin=dict(l=40, r=40, t=50, b=40),
+            title=dict(
+                text=f"{title}（当前 {current:.2f}）",
+                font=dict(size=12, color=COLOR_TEXT),
+            ),
+            template="plotly_white",
+            height=height,
+            margin=dict(l=36, r=28, t=46, b=36),
+            paper_bgcolor="#FFFFFF",
+            plot_bgcolor="#FFFFFF",
             hovermode="x unified",
-            yaxis_title=y_title,
             showlegend=False,
+            font=dict(
+                family="Microsoft YaHei, Arial, sans-serif",
+                size=11,
+                color=COLOR_TEXT,
+            ),
+        )
+
+        # 横轴可缩放，纵轴锁定
+        fig.update_xaxes(
+            showgrid=False,
+            showline=True,
+            linecolor="#DCE2E9",
+            tickfont=dict(size=10, color="#667085"),
+            tickformat="%Y-%m",
+            fixedrange=False,
+        )
+        fig.update_yaxes(
+            title_text=y_title,
+            title_font=dict(size=10, color="#667085"),
+            tickfont=dict(size=10, color="#667085"),
+            gridcolor=COLOR_GRID,
+            gridwidth=0.7,
+            zeroline=False,
+            showline=False,
+            fixedrange=True,
+            autorange=True,
         )
 
         return fig
 
-    # PE 图
-    pe_fig = make_valuation_chart(
-        pe_hist,
-        title=f"{selected_index} PE 历史",
-        color="#E53935",
-        y_title="PE",
-    )
-    if pe_fig:
-        st.plotly_chart(pe_fig, use_container_width=True)
-    else:
-        st.warning("PE 历史数据为空")
+    # 按 INDEX_POOL 顺序展示全部 8 个指数
+    for index_name in INDEX_POOL.keys():
+        st.markdown(f"#### {index_name}")
 
-    # PB 图
-    pb_fig = make_valuation_chart(
-        pb_hist,
-        title=f"{selected_index} PB 历史",
-        color="#2563EB",
-        y_title="PB",
-    )
-    if pb_fig:
-        st.plotly_chart(pb_fig, use_container_width=True)
-    else:
-        st.warning("PB 历史数据为空")
+        left_col, right_col = st.columns(2, gap="large")
+
+        # ---------- 左：PE ----------
+        with left_col:
+            try:
+                pe_hist = get_index_valuation_history(
+                    index_name, metric="PE"
+                )
+            except Exception as e:
+                st.warning(f"{index_name} PE 数据获取失败：{e}")
+                pe_hist = None
+
+            pe_fig = make_valuation_chart(
+                pe_hist,
+                title=f"{index_name} PE",
+                color="#E53935",
+                y_title="PE",
+                height=300,
+            )
+            if pe_fig:
+                st.plotly_chart(
+                    pe_fig,
+                    use_container_width=True,
+                    theme=None,
+                    config=PLOTLY_CONFIG,
+                )
+            else:
+                st.warning(f"{index_name} PE 历史数据为空")
+
+        # ---------- 右：PB ----------
+        with right_col:
+            try:
+                pb_hist = get_index_valuation_history(
+                    index_name, metric="PB"
+                )
+            except Exception as e:
+                st.warning(f"{index_name} PB 数据获取失败：{e}")
+                pb_hist = None
+
+            pb_fig = make_valuation_chart(
+                pb_hist,
+                title=f"{index_name} PB",
+                color="#2563EB",
+                y_title="PB",
+                height=300,
+            )
+            if pb_fig:
+                st.plotly_chart(
+                    pb_fig,
+                    use_container_width=True,
+                    theme=None,
+                    config=PLOTLY_CONFIG,
+                )
+            else:
+                st.warning(f"{index_name} PB 历史数据为空")
