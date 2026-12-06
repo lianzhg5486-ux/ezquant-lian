@@ -431,51 +431,48 @@ tab_flow, tab_val = st.tabs(["💰 资金流", "📊 指数估值"])
 # 左侧边栏+ 资金流内容（全部放进第一个 Tab）
 # ============================================================
 def render_flow_tab():
-        with st.sidebar:
+    with st.sidebar:
 
-            st.header("⚙️ 数据与筛选")
+        st.header("⚙️ 数据与筛选")
 
-            if st.button(
-                "🔄 更新资金流数据",
-                type="primary",
-                use_container_width=True,
-            ):
-                try:
-                    with st.spinner("正在更新历史资金流数据，请稍候……"):
-                        detail, _ = save_latest_data()
+        if st.button(
+            "🔄 更新资金流数据",
+            type="primary",
+            use_container_width=True,
+        ):
+            try:
+                with st.spinner("正在更新历史资金流数据，请稍候……"):
+                    detail, _ = save_latest_data()
 
-                    cached_load.clear()
+                cached_load.clear()
 
-                    st.success(
-                        f"更新完成，数据截至 "
-                        f"{detail.index.max():%Y-%m-%d}"
-                    )
+                st.success(
+                    f"更新完成，数据截至 "
+                    f"{detail.index.max():%Y-%m-%d}"
+                )
 
-                    st.rerun()
+                st.rerun()
 
-                except Exception as exc:
-                    st.error(f"数据更新失败：{exc}")
-                    st.exception(exc)
+            except Exception as exc:
+                st.error(f"数据更新失败：{exc}")
+                st.exception(exc)
 
-            st.caption(
-                "复用本地历史缓存；当前月份和缺失数据会重新获取。"
-            )
+        st.caption(
+            "复用本地历史缓存；当前月份和缺失数据会重新获取。"
+        )
 
-            st.divider()
+        st.divider()
 
-            # 总览 + 7个 ETF 分类。
-            st.subheader("ETF 分类")
+        st.subheader("ETF 分类")
 
-            selected_group = st.selectbox(
-                "选择页面",
-                options=["总览"] + list(ETF_GROUPS.keys()),
-                index=0,
-            )
+        selected_group = st.selectbox(
+            "选择页面",
+            options=["总览"] + list(ETF_GROUPS.keys()),
+            index=0,
+        )
 
-            st.divider()
-
-            st.subheader("日期范围")
-
+        st.divider()
+        st.subheader("日期范围")
 
     # ============================================================
     # 读取本地数据
@@ -487,13 +484,14 @@ def render_flow_tab():
         else 0
     )
 
-category_mtime = (
+    category_mtime = (
         CATEGORY_CSV.stat().st_mtime
         if CATEGORY_CSV.exists()
         else 0
     )
 
     detail = cached_load(str(DETAIL_CSV), detail_mtime)
+    category = cached_load(str(CATEGORY_CSV), category_mtime)
     category = cached_load(str(CATEGORY_CSV), category_mtime)
 
     if detail is None or category is None:
@@ -745,41 +743,41 @@ with tab_val:
     st.subheader("八大宽基指数估值")
 
 
-force_refresh = st.button(
-    "🔄 刷新估值数据",
-    use_container_width=True,
-)
-
-@st.cache_data(show_spinner="正在加载指数估值...", ttl=3600)
-def load_valuations():
-    return get_all_index_valuations(
-        force_refresh=False
+    force_refresh = st.button(
+        "🔄 刷新估值数据",
+        use_container_width=True,
     )
 
-try:
-    # 点击刷新按钮时，清除 Streamlit 的汇总结果缓存。
-    # 然后重新执行底层函数，强制更新本地 PE/PB 历史缓存。
-    if force_refresh:
-        load_valuations.clear()
+    @st.cache_data(show_spinner="正在加载指数估值...", ttl=3600)
+    def load_valuations():
+        return get_all_index_valuations(
+            force_refresh=False
+        )
 
-        with st.spinner("正在刷新八大指数 PE/PB 历史估值..."):
-            df_val = get_all_index_valuations(
-                force_refresh=True,
-                allow_stale=True,
-                continue_on_error=True,
-            )
-    else:
-        df_val = load_valuations()
+    try:
+        # 点击刷新按钮时，清除 Streamlit 的汇总结果缓存。
+        # 然后重新执行底层函数，强制更新本地 PE/PB 历史缓存。
+        if force_refresh:
+            load_valuations.clear()
 
-except Exception as e:
-    st.error(f"获取估值数据失败：{e}")
-    st.stop()
+            with st.spinner("正在刷新八大指数 PE/PB 历史估值..."):
+                df_val = get_all_index_valuations(
+                    force_refresh=True,
+                    allow_stale=True,
+                    continue_on_error=True,
+                )
+        else:
+            df_val = load_valuations()
+
+    except Exception as e:
+        st.error(f"获取估值数据失败：{e}")
+        st.stop()
 
 
     # 最新估值表格
     st.markdown("### 最新估值一览")
     show_cols = [c for c in ["name", "PE", "PE_percentile", "PE_avg", "PB", "PB_percentile", "PB_avg", "valuation_date"] if c in df_val.columns]
-    
+
     st.dataframe(
         df_val[show_cols].style.format({
             "PE": "{:.2f}",
