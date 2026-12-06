@@ -359,6 +359,12 @@ def make_flow_figure(series, height=360, show_legend=False):
 # Y轴始终显示当前筛选日期范围内的完整数据。
 # --------------------------------------------------------
 
+# 横轴：允许横向缩放和平移。
+    fig.update_xaxes(
+    fixedrange=False,
+)
+
+# 纵轴：禁止纵向缩放和平移，始终显示完整数据范围。
     fig.update_yaxes(
     fixedrange=True,
     autorange=True,
@@ -393,11 +399,22 @@ def render_flow_chart(title, series, height=360, show_legend=False):
         use_container_width=True,
         theme=None,
         config={
-            "displaylogo": False,
-            "displayModeBar": "hover",
-            "responsive": True,
-            "scrollZoom": True,
-        },
+    "displaylogo": False,
+    "displayModeBar": "hover",
+    "responsive": True,
+
+    # 鼠标滚轮缩放横轴。
+    "scrollZoom": True,
+
+    # 双击恢复初始视图。
+    "doubleClick": "reset",
+
+    # 隐藏不需要的工具栏按钮。
+    "modeBarButtonsToRemove": [
+        "zoomIn2d",
+        "zoomOut2d",
+    ],
+},
     )
 
 
@@ -413,333 +430,351 @@ tab_flow, tab_val = st.tabs(["💰 资金流", "📊 指数估值"])
 # ============================================================
 # 左侧边栏+ 资金流内容（全部放进第一个 Tab）
 # ============================================================
-with tab_flow:
-    with st.sidebar:
+def render_flow_tab():
+        with st.sidebar:
 
-        st.header("⚙️ 数据与筛选")
+            st.header("⚙️ 数据与筛选")
 
-        if st.button(
-            "🔄 更新资金流数据",
-            type="primary",
-            use_container_width=True,
-        ):
-            try:
-                with st.spinner("正在更新历史资金流数据，请稍候……"):
-                    detail, _ = save_latest_data()
+            if st.button(
+                "🔄 更新资金流数据",
+                type="primary",
+                use_container_width=True,
+            ):
+                try:
+                    with st.spinner("正在更新历史资金流数据，请稍候……"):
+                        detail, _ = save_latest_data()
 
-                cached_load.clear()
+                    cached_load.clear()
 
-                st.success(
-                    f"更新完成，数据截至 "
-                    f"{detail.index.max():%Y-%m-%d}"
-                )
+                    st.success(
+                        f"更新完成，数据截至 "
+                        f"{detail.index.max():%Y-%m-%d}"
+                    )
 
-                st.rerun()
+                    st.rerun()
 
-            except Exception as exc:
-                st.error(f"数据更新失败：{exc}")
-                st.exception(exc)
+                except Exception as exc:
+                    st.error(f"数据更新失败：{exc}")
+                    st.exception(exc)
 
-        st.caption(
-            "复用本地历史缓存；当前月份和缺失数据会重新获取。"
-        )
+            st.caption(
+                "复用本地历史缓存；当前月份和缺失数据会重新获取。"
+            )
 
-        st.divider()
+            st.divider()
 
-        # 总览 + 7个 ETF 分类。
-        st.subheader("ETF 分类")
+            # 总览 + 7个 ETF 分类。
+            st.subheader("ETF 分类")
 
-        selected_group = st.selectbox(
-            "选择页面",
-            options=["总览"] + list(ETF_GROUPS.keys()),
-            index=0,
-        )
+            selected_group = st.selectbox(
+                "选择页面",
+                options=["总览"] + list(ETF_GROUPS.keys()),
+                index=0,
+            )
 
-        st.divider()
+            st.divider()
 
-        st.subheader("日期范围")
+            st.subheader("日期范围")
 
 
-# ============================================================
-# 读取本地数据
-# ============================================================
+    # ============================================================
+    # 读取本地数据
+    # ============================================================
 
-detail_mtime = (
-    DETAIL_CSV.stat().st_mtime
-    if DETAIL_CSV.exists()
-    else 0
-)
+    detail_mtime = (
+        DETAIL_CSV.stat().st_mtime
+        if DETAIL_CSV.exists()
+        else 0
+    )
 
 category_mtime = (
-    CATEGORY_CSV.stat().st_mtime
-    if CATEGORY_CSV.exists()
-    else 0
-)
-
-detail = cached_load(str(DETAIL_CSV), detail_mtime)
-category = cached_load(str(CATEGORY_CSV), category_mtime)
-
-if detail is None or category is None:
-    st.info(
-        "目前还没有本地资金流数据。"
-        "请点击左侧「更新资金流数据」进行首次历史采集。"
-    )
-    st.stop()
-
-if detail.empty or category.empty:
-    st.warning(
-        "本地 CSV 没有可展示的数据，请重新采集。"
-    )
-    st.stop()
-
-
-# ============================================================
-# 日期范围筛选
-# ============================================================
-
-date_min = detail.index.min().date()
-date_max = detail.index.max().date()
-
-
-with st.sidebar:
-    start_date = st.date_input(
-        "开始日期",
-        value=date_min,
-        min_value=date_min,
-        max_value=date_max,
-        format="YYYY-MM-DD",
-        key="fundflow_start_date",
+        CATEGORY_CSV.stat().st_mtime
+        if CATEGORY_CSV.exists()
+        else 0
     )
 
-    end_date = st.date_input(
-        "结束日期",
-        value=date_max,
-        min_value=date_min,
-        max_value=date_max,
-        format="YYYY-MM-DD",
-        key="fundflow_end_date",
-    )
+    detail = cached_load(str(DETAIL_CSV), detail_mtime)
+    category = cached_load(str(CATEGORY_CSV), category_mtime)
 
-    st.caption(
-        f"数据覆盖：{date_min:%Y-%m-%d} 至 {date_max:%Y-%m-%d}"
-    )
+    if detail is None or category is None:
+        st.info(
+            "目前还没有本地资金流数据。"
+            "请点击左侧「更新资金流数据」进行首次历史采集。"
+        )
+        return
 
-    if start_date > end_date:
-        st.error("开始日期不能晚于结束日期。")
-        st.stop()
-
-    date_range = (start_date, end_date)
+    if detail.empty or category.empty:
+        st.warning(
+            "本地 CSV 没有可展示的数据，请重新采集。"
+        )
+        return
 
 
-detail_filtered = filter_date(detail, date_range)
-category_filtered = filter_date(category, date_range)
+    # ============================================================
+    # 日期范围筛选
+    # ============================================================
 
-if detail_filtered.empty:
-    st.warning("当前日期范围没有可展示的数据。")
-    st.stop()
+    date_min = detail.index.min().date()
+    date_max = detail.index.max().date()
 
 
-# ============================================================
-# 页面一：总览
-# ============================================================
+    with st.sidebar:
+        start_date = st.date_input(
+            "开始日期",
+            value=date_min,
+            min_value=date_min,
+            max_value=date_max,
+            format="YYYY-MM-DD",
+            key="fundflow_start_date",
+        )
 
-if selected_group == "总览":
+        end_date = st.date_input(
+            "结束日期",
+            value=date_max,
+            min_value=date_min,
+            max_value=date_max,
+            format="YYYY-MM-DD",
+            key="fundflow_end_date",
+        )
 
-    total_series = detail_filtered["合计"].dropna()
+        st.caption(
+            f"数据覆盖：{date_min:%Y-%m-%d} 至 {date_max:%Y-%m-%d}"
+        )
 
-    if total_series.empty:
-        st.warning("全部合计暂无有效数据。")
-        st.stop()
+        if start_date > end_date:
+            st.error("开始日期不能晚于结束日期。")
+            return
 
-    # --------------------------------------------------------
-    # 顶部统计指标
-    # --------------------------------------------------------
+        date_range = (start_date, end_date)
 
-    metric1, metric2, metric3, metric4 = st.columns(4)
 
-    metric1.metric(
-        "区间累计资金流",
-        format_yuan(total_series.sum()),
-    )
+    detail_filtered = filter_date(detail, date_range)
+    category_filtered = filter_date(category, date_range)
 
-    metric2.metric(
-        "最新交易日资金流",
-        format_yuan(total_series.iloc[-1]),
-        delta=total_series.index[-1].strftime("%Y-%m-%d"),
-    )
+    if detail_filtered.empty:
+        st.warning("当前日期范围没有可展示的数据。")
+        return
 
-    metric3.metric(
-        "净流入交易日",
-        f"{int((total_series > 0).sum())} 天",
-    )
 
-    metric4.metric(
-        "净流出交易日",
-        f"{int((total_series < 0).sum())} 天",
-    )
+    # ============================================================
+    # 页面一：总览
+    # ============================================================
+
+    if selected_group == "总览":
+
+        total_series = detail_filtered["合计"].dropna()
+
+        if total_series.empty:
+            st.warning("全部合计暂无有效数据。")
+            return
+
+        # --------------------------------------------------------
+        # 顶部统计指标
+        # --------------------------------------------------------
+
+        metric1, metric2, metric3, metric4 = st.columns(4)
+
+        metric1.metric(
+            "区间累计资金流",
+            format_yuan(total_series.sum()),
+        )
+
+        metric2.metric(
+            "最新交易日资金流",
+            format_yuan(total_series.iloc[-1]),
+            delta=total_series.index[-1].strftime("%Y-%m-%d"),
+        )
+
+        metric3.metric(
+            "净流入交易日",
+            f"{int((total_series > 0).sum())} 天",
+        )
+
+        metric4.metric(
+            "净流出交易日",
+            f"{int((total_series < 0).sum())} 天",
+        )
+
+        st.divider()
+
+        # --------------------------------------------------------
+        # 全部合计：独占整行
+        # --------------------------------------------------------
+
+        render_flow_chart(
+            "全部合计 · 资金流走势",
+            total_series,
+            height=480,
+            show_legend=True,
+        )
+
+        st.divider()
+
+        # --------------------------------------------------------
+        # 8个指数：两列四行
+        # --------------------------------------------------------
+
+        st.subheader("8 大指数 · 资金流走势")
+
+        st.caption(
+            "各指数独立展示累计资金流和每日资金流。"
+        )
+
+        for row_start in range(0, len(INDEX_NAMES), 2):
+
+            left_col, right_col = st.columns(2, gap="large")
+
+            current_names = INDEX_NAMES[row_start:row_start + 2]
+
+            for col, index_name in zip(
+                [left_col, right_col],
+                current_names,
+            ):
+
+                with col:
+
+                    if index_name not in category_filtered.columns:
+                        st.warning(f"{index_name} 暂无数据")
+                        continue
+
+                    index_series = category_filtered[index_name].dropna()
+
+                    render_flow_chart(
+                        f"{index_name} · 资金流走势",
+                        index_series,
+                        height=330,
+                    )
+
+
+    # ============================================================
+    # 页面二：单个 ETF 分类
+    # ============================================================
+
+    else:
+
+        selected_pool = ETF_GROUPS[selected_group]
+
+        # 当前分类所有 ETF 名称。
+        etf_names = list(selected_pool.keys())
+
+        st.subheader(f"{selected_group} · ETF 资金流走势")
+
+        st.caption(
+            f"当前分类包含 {len(etf_names)} 只 ETF，"
+            "每只 ETF 独立展示累计资金流和每日资金流。"
+        )
+
+        # 当前分类合计。
+        available_names = [
+            name for name in etf_names
+            if name in detail_filtered.columns
+        ]
+
+        if not available_names:
+            st.warning("当前分类没有可展示的 ETF 数据。")
+            return
+
+        group_total = detail_filtered[available_names].sum(
+            axis=1,
+            min_count=1,
+        ).dropna()
+
+        # 分类统计指标。
+        metric1, metric2, metric3 = st.columns(3)
+
+        metric1.metric(
+            "分类区间累计资金流",
+            format_yuan(group_total.sum()),
+        )
+
+        metric2.metric(
+            "分类最新交易日资金流",
+            format_yuan(group_total.iloc[-1]) if not group_total.empty else "—",
+        )
+
+        metric3.metric(
+            "ETF 数量",
+            f"{len(available_names)} 只",
+        )
+
+        st.divider()
+
+        # --------------------------------------------------------
+        # 分类内 ETF：两列排列
+        # --------------------------------------------------------
+
+        for row_start in range(0, len(available_names), 2):
+
+            left_col, right_col = st.columns(2, gap="large")
+
+            current_names = available_names[row_start:row_start + 2]
+
+            for col, etf_name in zip(
+                [left_col, right_col],
+                current_names,
+            ):
+
+                with col:
+
+                    etf_series = detail_filtered[etf_name].dropna()
+
+                    etf_code = selected_pool[etf_name]
+
+                    render_flow_chart(
+                        f"{etf_name}（{etf_code}）",
+                        etf_series,
+                        height=350,
+                    )
+
+
+    # ============================================================
+    # 数据说明
+    # ============================================================
 
     st.divider()
 
-    # --------------------------------------------------------
-    # 全部合计：独占整行
-    # --------------------------------------------------------
-
-    render_flow_chart(
-        "全部合计 · 资金流走势",
-        total_series,
-        height=480,
-        show_legend=True,
-    )
-
-    st.divider()
-
-    # --------------------------------------------------------
-    # 8个指数：两列四行
-    # --------------------------------------------------------
-
-    st.subheader("8 大指数 · 资金流走势")
-
     st.caption(
-        "各指数独立展示累计资金流和每日资金流。"
+        "资金流估算口径：每日资金流 = "
+        "（当日基金份额 − 上一交易日基金份额）"
+        " × 当日单位净值 ÷ 1e8。"
+        "该指标为估算值，不等同于交易所公布的官方净申赎金额。"
     )
-
-    for row_start in range(0, len(INDEX_NAMES), 2):
-
-        left_col, right_col = st.columns(2, gap="large")
-
-        current_names = INDEX_NAMES[row_start:row_start + 2]
-
-        for col, index_name in zip(
-            [left_col, right_col],
-            current_names,
-        ):
-
-            with col:
-
-                if index_name not in category_filtered.columns:
-                    st.warning(f"{index_name} 暂无数据")
-                    continue
-
-                index_series = category_filtered[index_name].dropna()
-
-                render_flow_chart(
-                    f"{index_name} · 资金流走势",
-                    index_series,
-                    height=330,
-                )
-
-
-# ============================================================
-# 页面二：单个 ETF 分类
-# ============================================================
-
-else:
-
-    selected_pool = ETF_GROUPS[selected_group]
-
-    # 当前分类所有 ETF 名称。
-    etf_names = list(selected_pool.keys())
-
-    st.subheader(f"{selected_group} · ETF 资金流走势")
-
-    st.caption(
-        f"当前分类包含 {len(etf_names)} 只 ETF，"
-        "每只 ETF 独立展示累计资金流和每日资金流。"
-    )
-
-    # 当前分类合计。
-    available_names = [
-        name for name in etf_names
-        if name in detail_filtered.columns
-    ]
-
-    if not available_names:
-        st.warning("当前分类没有可展示的 ETF 数据。")
-        st.stop()
-
-    group_total = detail_filtered[available_names].sum(
-        axis=1,
-        min_count=1,
-    ).dropna()
-
-    # 分类统计指标。
-    metric1, metric2, metric3 = st.columns(3)
-
-    metric1.metric(
-        "分类区间累计资金流",
-        format_yuan(group_total.sum()),
-    )
-
-    metric2.metric(
-        "分类最新交易日资金流",
-        format_yuan(group_total.iloc[-1]) if not group_total.empty else "—",
-    )
-
-    metric3.metric(
-        "ETF 数量",
-        f"{len(available_names)} 只",
-    )
-
-    st.divider()
-
-    # --------------------------------------------------------
-    # 分类内 ETF：两列排列
-    # --------------------------------------------------------
-
-    for row_start in range(0, len(available_names), 2):
-
-        left_col, right_col = st.columns(2, gap="large")
-
-        current_names = available_names[row_start:row_start + 2]
-
-        for col, etf_name in zip(
-            [left_col, right_col],
-            current_names,
-        ):
-
-            with col:
-
-                etf_series = detail_filtered[etf_name].dropna()
-
-                etf_code = selected_pool[etf_name]
-
-                render_flow_chart(
-                    f"{etf_name}（{etf_code}）",
-                    etf_series,
-                    height=350,
-                )
-
-
-# ============================================================
-# 数据说明
-# ============================================================
-
-st.divider()
-
-st.caption(
-    "资金流估算口径：每日资金流 = "
-    "（当日基金份额 − 上一交易日基金份额）"
-    " × 当日单位净值 ÷ 1e8。"
-    "该指标为估算值，不等同于交易所公布的官方净申赎金额。"
-)
+with tab_flow:
+    render_flow_tab()
 with tab_val:
     st.subheader("八大宽基指数估值")
 
-    force_refresh = st.button("🔄 刷新估值数据", use_container_width=True)
 
-    @st.cache_data(show_spinner="正在加载指数估值...", ttl=3600)
-    def load_valuations(force: bool = False):
-        return get_all_index_valuations(force_refresh=force)
+force_refresh = st.button(
+    "🔄 刷新估值数据",
+    use_container_width=True,
+)
 
-    try:
-        df_val = load_valuations(force_refresh)
-    except Exception as e:
-        st.error(f"获取估值数据失败：{e}")
-        st.stop()
+@st.cache_data(show_spinner="正在加载指数估值...", ttl=3600)
+def load_valuations():
+    return get_all_index_valuations(
+        force_refresh=False
+    )
 
-    if df_val is None or df_val.empty:
-        st.warning("暂无估值数据，请点击刷新。")
-        st.stop()
+try:
+    # 点击刷新按钮时，清除 Streamlit 的汇总结果缓存。
+    # 然后重新执行底层函数，强制更新本地 PE/PB 历史缓存。
+    if force_refresh:
+        load_valuations.clear()
+
+        with st.spinner("正在刷新八大指数 PE/PB 历史估值..."):
+            df_val = get_all_index_valuations(
+                force_refresh=True,
+                allow_stale=True,
+                continue_on_error=True,
+            )
+    else:
+        df_val = load_valuations()
+
+except Exception as e:
+    st.error(f"获取估值数据失败：{e}")
+    st.stop()
+
 
     # 最新估值表格
     st.markdown("### 最新估值一览")
