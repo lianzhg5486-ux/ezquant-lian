@@ -346,6 +346,41 @@ def _with_cache_status(
     return result
 
 
+def get_industry_valuation_data_local() -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """纯本地读取行业估值快照；缓存过期也返回，绝不联网。
+
+    返回 (payload, meta)。payload 为 None 时 meta["status"] 说明原因：
+        missing / corrupt
+    """
+    if not CACHE_PATH.exists():
+        return None, {"status": "missing", "path": str(CACHE_PATH)}
+
+    try:
+        payload = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return None, {
+            "status": "corrupt",
+            "path": str(CACHE_PATH),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    if not isinstance(payload, dict) or not payload.get("indices"):
+        return None, {
+            "status": "corrupt",
+            "path": str(CACHE_PATH),
+            "error": "缓存结构不完整（缺少 indices）",
+        }
+
+    result = _with_cache_status(payload, cache_hit=True)
+    return result, {
+        "status": "ok",
+        "path": str(CACHE_PATH),
+        "fetched_at": payload.get("fetched_at"),
+        "data_as_of": payload.get("api", {}).get("data_as_of"),
+        "fresh": bool(_cache_is_fresh(payload)),
+    }
+
+
 def get_industry_valuation_data(
     *,
     force_refresh: bool = False,

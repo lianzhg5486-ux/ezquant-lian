@@ -44,6 +44,8 @@ from ezquant.fundflow import (
     get_flow_integrity,
     calc_etf_flow,
     get_etf_share,
+    get_share_history,
+    migrate_share_cache,
     get_etf_nav,
     format_flow_board,
     list_flow_etfs,

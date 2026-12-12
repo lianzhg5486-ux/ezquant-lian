@@ -95,6 +95,10 @@ DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "output" / "fundflow_c
 # 修改资金流计算口径时，将版本号加 1，旧缓存会自动重新计算。
 FLOW_CACHE_VERSION = 2
 
+# 份额缓存版本（按 ETF 独立保存）。
+# 只影响份额缓存的合并与校验，不参与资金流公式。
+SHARE_CACHE_VERSION = 1
+
 # 上交所接口采用全局串行节流，避免多线程同时发起请求。
 _SSE_REQUEST_LOCK = threading.Lock()
 
@@ -163,6 +167,454 @@ def _write_cache(path, value): #保存缓存
 
 def _empty_series(index, name): #生成空数据序列
     return pd.Series(float("nan"), index=index, name=name, dtype=float)
+
+
+
+# ============================================================
+# 份额缓存：按 ETF 独立保存
+# ============================================================
+# 组织方式与 nav / etf_daily 一致：每只 ETF 一个文件。
+#   sse_daily/{code}.pkl      上交所，每交易日一条份额
+#   szse_monthly/{code}.pkl   深交所，保留接口原始日频数据点
+# 旧的按日期/按月份文件（YYYY-MM-DD.pkl / YYYY-MM.pkl）继续保留在原目录，
+# 只作为迁移来源读取，永不删除或覆盖。
+
+def _share_folder(exchange):
+    """份额缓存子目录名。"""
+    return "sse_daily" if exchange == "SH" else "szse_monthly"
+
+
+def _share_cache_dir(exchange, cache_dir=None):
+    root = _cache_root(cache_dir) / _share_folder(exchange)
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _share_cache_path(code, exchange, cache_dir=None):
+    """单只 ETF 份额缓存路径：sse_daily/{code}.pkl 或 szse_monthly/{code}.pkl。"""
+    return _share_cache_dir(exchange, cache_dir) / f"{_normalize_code(code)}.pkl"
+
+
+def _zfill_code(series):
+    """把基金代码规范为 6 位数字字符串（不使用正则）。"""
+    return (
+        series.astype(str)
+        .str.strip()
+        .str.split(".")
+        .str[0]
+        .str.zfill(6)
+    )
+
+
+def _normalize_share_frame(data, code, exchange):
+    """把任意份额数据整理成 DataFrame(index=Date, columns=['Share'])。"""
+    if data is None:
+        return None
+
+    if isinstance(data, pd.Series):
+        frame = data.to_frame("Share")
+    elif isinstance(data, pd.DataFrame):
+        if "Share" in data.columns:
+            frame = data[["Share"]].copy()
+        elif "基金份额" in data.columns:
+            frame = data[["基金份额"]].rename(columns={"基金份额": "Share"})
+        else:
+            return None
+    else:
+        return None
+
+    if frame.empty:
+        return None
+
+    frame = frame.copy()
+    frame.index = pd.Index(
+        [_date_str(x) for x in frame.index], name="Date"
+    )
+    frame["Share"] = pd.to_numeric(frame["Share"], errors="coerce")
+    frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+
+    if frame.empty:
+        return None
+
+    frame.attrs.update(
+        {
+            "share_cache_version": SHARE_CACHE_VERSION,
+            "exchange": exchange,
+            "code": _normalize_code(code),
+        }
+    )
+    return frame
+
+
+def _read_share_cache(code, exchange, cache_dir=None):
+    """读取单只 ETF 的份额缓存；不存在或损坏时返回 None。"""
+    return _normalize_share_frame(
+        _read_cache(_share_cache_path(code, exchange, cache_dir)),
+        code,
+        exchange,
+    )
+
+
+def _write_share_cache(code, exchange, frame, cache_dir=None, origin=None):
+    """合并写入单只 ETF 份额缓存（原子写入，重复执行不产生重复行）。"""
+    if frame is None:
+        return None
+
+    code = _normalize_code(code)
+    frame = _normalize_share_frame(frame, code, exchange)
+    if frame is None or frame.empty:
+        return None
+
+    existing = _read_share_cache(code, exchange, cache_dir)
+    if existing is not None and not existing.empty:
+        merged = pd.concat([existing, frame])
+        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+    else:
+        merged = frame.sort_index()
+
+    merged = merged[["Share"]]
+    merged.index.name = "Date"
+    merged.attrs.update(
+        {
+            "share_cache_version": SHARE_CACHE_VERSION,
+            "exchange": exchange,
+            "code": code,
+            "origin": origin or _share_folder(exchange),
+        }
+    )
+    _write_cache(_share_cache_path(code, exchange, cache_dir), merged)
+    return merged
+
+
+def _share_value_from_snapshot(snapshot, code):
+    """从上交所单日全市场快照取出某只 ETF 的份额；缺失返回 None。"""
+    if (
+        snapshot is None
+        or not isinstance(snapshot, pd.DataFrame)
+        or snapshot.empty
+    ):
+        return None
+    if "基金代码" not in snapshot.columns or "基金份额" not in snapshot.columns:
+        return None
+
+    code = _normalize_code(code)
+    match = snapshot[_zfill_code(snapshot["基金代码"]) == code]
+    if match.empty:
+        return None
+
+    value = pd.to_numeric(match.iloc[0]["基金份额"], errors="coerce")
+    return None if pd.isna(value) else float(value)
+
+
+def _share_frame_from_long(long_df, code, exchange):
+    """从深交所长表（日期/基金代码/基金份额）提取单只 ETF 的每日份额。"""
+    if (
+        long_df is None
+        or not isinstance(long_df, pd.DataFrame)
+        or long_df.empty
+    ):
+        return None
+    if not {"日期", "基金代码", "基金份额"}.issubset(long_df.columns):
+        return None
+
+    code = _normalize_code(code)
+    match = long_df[_zfill_code(long_df["基金代码"]) == code]
+    if match.empty:
+        return None
+
+    series = (
+        match.drop_duplicates("日期", keep="last")
+        .set_index("日期")["基金份额"]
+    )
+    return _normalize_share_frame(series, code, exchange)
+
+
+def _persist_sse_snapshots(snapshots, codes, cache_dir=None):
+    """把上交所快照按 ETF 分别落盘；单只失败不影响其他 ETF。"""
+    if not codes or not snapshots:
+        return
+
+    for code in codes:
+        try:
+            normalized = _normalize_code(code)
+            rows = {}
+            for date_key, snapshot in snapshots.items():
+                value = _share_value_from_snapshot(snapshot, normalized)
+                if value is not None:
+                    rows[date_key] = value
+
+            if rows:
+                _write_share_cache(
+                    normalized,
+                    "SH",
+                    pd.Series(rows, dtype=float),
+                    cache_dir=cache_dir,
+                    origin="sse_daily",
+                )
+        except Exception as exc:
+            print(
+                f"[资金流] 上交所份额缓存写入失败 {code}：{exc}；"
+                f"不影响其他 ETF"
+            )
+
+
+def _persist_szse_snapshots(long_df, codes, cache_dir=None):
+    """把深交所长表按 ETF 分别落盘；单只失败不影响其他 ETF。"""
+    if codes is None or long_df is None:
+        return
+    if not isinstance(long_df, pd.DataFrame) or long_df.empty:
+        return
+
+    for code in codes:
+        try:
+            frame = _share_frame_from_long(long_df, code, "SZ")
+            if frame is None or frame.empty:
+                continue
+            _write_share_cache(
+                code,
+                "SZ",
+                frame,
+                cache_dir=cache_dir,
+                origin="szse_monthly",
+            )
+        except Exception as exc:
+            print(
+                f"[资金流] 深交所份额缓存写入失败 {code}：{exc}；"
+                f"不影响其他 ETF"
+            )
+
+
+def get_share_history(code, dates, exchange=None, cache_dir=None):
+    """
+    统一份额读取接口。
+
+    优先读取单只 ETF 的份额缓存；缓存未覆盖所需日期时才联网补齐。
+    返回 Series(index=YYYY-MM-DD, name="基金份额")；缺失日期为 NaN，绝不填 0。
+    """
+    code = _normalize_code(code)
+    exchange = exchange or _market_of(code)
+    dates = [_date_str(d) for d in dates]
+
+    if not dates:
+        return _empty_series([], "基金份额")
+
+    cached = _read_share_cache(code, exchange, cache_dir)
+    have = set(cached.index) if cached is not None else set()
+    missing = [d for d in dates if d not in have]
+
+    if missing:
+        try:
+            if exchange == "SH":
+                snapshots = fetch_share_snapshots_sh(
+                    missing, codes=[code], cache_dir=cache_dir
+                )
+                rows = {}
+                for date_key, snapshot in snapshots.items():
+                    value = _share_value_from_snapshot(snapshot, code)
+                    if value is not None:
+                        rows[date_key] = value
+                if rows:
+                    cached = _write_share_cache(
+                        code,
+                        "SH",
+                        pd.Series(rows, dtype=float),
+                        cache_dir=cache_dir,
+                        origin="sse_daily",
+                    )
+            else:
+                long_df = get_share_sz_raw(missing, cache_dir=cache_dir)
+                frame = _share_frame_from_long(long_df, code, exchange)
+                if frame is not None and not frame.empty:
+                    cached = _write_share_cache(
+                        code,
+                        "SZ",
+                        frame,
+                        cache_dir=cache_dir,
+                        origin="szse_monthly",
+                    )
+        except Exception as exc:
+            # 补齐失败时只用已有缓存，缺失日期保持 NaN，绝不填 0。
+            print(
+                f"[资金流] {code} 份额补齐失败，改用本地缓存：{exc}；"
+                f"缺失日期按 NaN 处理"
+            )
+
+    if cached is None or cached.empty:
+        return _empty_series(dates, "基金份额")
+
+    return cached["Share"].reindex(dates).rename("基金份额")
+
+
+def _is_legacy_share_file(path, exchange):
+    """判断是否为旧版按日期/按月份组织的份额缓存文件。"""
+    parts = path.stem.split("-")
+    expected = 3 if exchange == "SH" else 2
+    return len(parts) == expected and all(p.isdigit() for p in parts)
+
+
+def _iter_legacy_share_files(exchange, cache_dir=None):
+    """列出旧版份额缓存文件；只匹配旧命名，不碰按 ETF 的新文件。"""
+    root = _cache_root(cache_dir) / _share_folder(exchange)
+    if not root.exists():
+        return []
+    return sorted(
+        p
+        for p in root.glob("*.pkl")
+        if p.is_file() and _is_legacy_share_file(p, exchange)
+    )
+
+
+def migrate_share_cache(cache_dir=None, codes=None, dry_run=False):
+    """
+    把旧版按日期/按月份的份额缓存迁移为按 ETF 独立缓存。
+
+    安全约束：
+        1. 旧文件只读，绝不删除、移动或覆盖。
+        2. 新文件写入 sse_daily/{code}.pkl / szse_monthly/{code}.pkl。
+        3. 使用临时文件 + 原子替换（复用 _write_cache）。
+        4. 同一日期以新数据覆盖旧数据；重复执行不会产生重复行。
+        5. 全流程不发起任何网络请求。
+
+    参数：
+        codes: 需要迁移的 ETF 代码；None 表示旧缓存中出现的全部代码。
+        dry_run: True 时只统计不写入。
+
+    返回：{"SH": {...}, "SZ": {...}} 统计信息。
+    """
+    wanted = {_normalize_code(c) for c in codes} if codes else None
+    report = {}
+
+    for exchange in ("SH", "SZ"):
+        files = _iter_legacy_share_files(exchange, cache_dir)
+        collected = {}
+        skipped = 0
+
+        for legacy_path in files:
+            legacy = _read_cache(legacy_path)
+            if (
+                legacy is None
+                or not isinstance(legacy, pd.DataFrame)
+                or legacy.empty
+            ):
+                skipped += 1
+                continue
+
+            if exchange == "SH":
+                if not {"基金代码", "基金份额"}.issubset(legacy.columns):
+                    skipped += 1
+                    continue
+
+                snapshot = legacy.copy()
+                snapshot["基金代码"] = _zfill_code(snapshot["基金代码"])
+                date_key = legacy_path.stem
+
+                targets = (
+                    wanted
+                    if wanted is not None
+                    else set(snapshot["基金代码"].unique())
+                )
+
+                for code in targets:
+                    match = snapshot[snapshot["基金代码"] == code]
+                    if match.empty:
+                        continue
+                    value = pd.to_numeric(
+                        match.iloc[0]["基金份额"], errors="coerce"
+                    )
+                    if pd.isna(value):
+                        continue
+                    collected.setdefault(code, []).append(
+                        pd.Series({date_key: float(value)}, dtype=float)
+                    )
+            else:
+                if not {"日期", "基金代码", "基金份额"}.issubset(
+                    legacy.columns
+                ):
+                    skipped += 1
+                    continue
+
+                normalized = legacy.copy()
+                normalized["基金代码"] = _zfill_code(normalized["基金代码"])
+                normalized["日期"] = pd.to_datetime(
+                    normalized["日期"], errors="coerce"
+                ).dt.strftime("%Y-%m-%d")
+                normalized["基金份额"] = pd.to_numeric(
+                    normalized["基金份额"], errors="coerce"
+                )
+                normalized = normalized.dropna(
+                    subset=["日期", "基金份额"]
+                )
+
+                targets = (
+                    wanted
+                    if wanted is not None
+                    else set(normalized["基金代码"].unique())
+                )
+
+                for code in targets:
+                    frame = _share_frame_from_long(
+                        normalized, code, exchange
+                    )
+                    if frame is None or frame.empty:
+                        continue
+                    collected.setdefault(code, []).append(frame["Share"])
+
+        written = 0
+        rows_total = 0
+
+        for code, parts in sorted(collected.items()):
+            combined = pd.concat(parts)
+            combined = combined[~combined.index.duplicated(keep="last")]
+            frame = _normalize_share_frame(combined, code, exchange)
+            if frame is None or frame.empty:
+                continue
+
+            rows_total += len(frame)
+            written += 1
+
+            if dry_run:
+                continue
+
+            existing = _read_share_cache(code, exchange, cache_dir)
+            if existing is not None and not existing.empty:
+                merged = pd.concat([existing, frame])
+                merged = merged[
+                    ~merged.index.duplicated(keep="last")
+                ].sort_index()
+            else:
+                merged = frame.sort_index()
+
+            merged = merged[["Share"]]
+            merged.index.name = "Date"
+            merged.attrs.update(
+                {
+                    "share_cache_version": SHARE_CACHE_VERSION,
+                    "exchange": exchange,
+                    "code": code,
+                    "origin": _share_folder(exchange),
+                }
+            )
+            _write_cache(
+                _share_cache_path(code, exchange, cache_dir), merged
+            )
+
+        report[exchange] = {
+            "legacy_files": len(files),
+            "skipped_files": skipped,
+            "etfs_written": written,
+            "rows_total": rows_total,
+            "dry_run": dry_run,
+        }
+
+        print(
+            f"[份额迁移] {exchange}：旧文件 {len(files)} 个，"
+            f"跳过 {skipped} 个，"
+            f"{'待写入' if dry_run else '已写入'} {written} 只 ETF，"
+            f"共 {rows_total} 行"
+        )
+
+    return report
+
 
 
 # ============================================================
@@ -248,6 +700,7 @@ def _get_trading_days(n, end=None):#获取最近N个交易日
 
 def fetch_share_snapshots_sh(#每天上交所全市场的数据
     dates,#需要获取份额的交易日
+    codes=None,#需要按 ETF 落盘的代码；None 表示只返回快照不落盘
     max_workers=1,#线程池最大工作线程数
     cache_dir=None,#缓存目录
     request_interval=1.0,#每次请求前等待时间
@@ -256,6 +709,10 @@ def fetch_share_snapshots_sh(#每天上交所全市场的数据
 ):
     """
     每个交易日请求一次上交所全市场快照。
+
+    网络粒度不变：仍按交易日一次拉取全市场，不会变成按 ETF 逐只请求。
+    codes 非空时，额外把结果按 ETF 分别写入 ``sse_daily/{code}.pkl``；
+    单只 ETF 写盘失败不影响其他 ETF，也不影响返回的快照字典。
 
     默认串行请求（max_workers=1），请求间隔1秒；失败后最多重试3次。
     重试等待依次为2/5/10秒。只有非空成功结果才写入缓存。
@@ -358,6 +815,10 @@ def fetch_share_snapshots_sh(#每天上交所全市场的数据
             f"（含本地缓存），失败 {failed_count} 天；"
             f"失败日期按缺失值处理，不写入缓存，下次运行会重试"
         )
+
+    # 按 ETF 落盘（每只 ETF 独立文件，单只失败互不影响）。
+    _persist_sse_snapshots(snapshots, codes, cache_dir=cache_dir)
+
     return snapshots
 
 
@@ -1316,6 +1777,7 @@ def get_flow_board(#是一个总调度函数，它自己不负责具体的资金
     snapshots = (#如果ETF池里存在上交所ETF，就提前获取上交所份额快照
         fetch_share_snapshots_sh(
             all_dates,
+            codes=sh_codes,
             max_workers=sh_max_workers,
             cache_dir=cache_dir,
             request_interval=sh_request_interval,
@@ -1324,6 +1786,10 @@ def get_flow_board(#是一个总调度函数，它自己不负责具体的资金
         if sh_codes else None
     )
     sz_raw = get_share_sz_raw(all_dates, cache_dir=cache_dir) if sz_codes else None#如果有深交所ETF，就提前获取深交所份额原始数据
+
+    # 深市：按 ETF 分别落盘（网络粒度仍是按自然月一次请求）。
+    if sz_codes and sz_raw is not None and not sz_raw.empty:
+        _persist_szse_snapshots(sz_raw, sz_codes, cache_dir=cache_dir)
 
     for idx, (name, code) in enumerate(etf_pool.items(), start=1):#遍历ETF，逐只计算资金流
         market = _market_of(code)

@@ -281,6 +281,45 @@ def _write_cache(path, history, fetched_at=None):
     os.replace(temp_path, path)
 
 
+def get_index_valuation_history_local(name_or_code, metric="PE"):
+    """纯本地读取单指数 PE/PB 历史缓存；缓存过期也返回，绝不联网。
+
+    返回 (history, meta)：
+        history 为 DataFrame 或 None
+        meta = {"status": "ok"|"missing"|"corrupt", "path": str,
+                "fetched_at": str|None}
+    """
+    name, code = resolve_index(name_or_code)
+    metric = _normalize_metric(metric)
+    path = _cache_path(code, metric)
+
+    if not path.exists():
+        return None, {"status": "missing", "path": str(path)}
+
+    try:
+        history = pd.read_pickle(path)
+    except Exception as exc:
+        return None, {
+            "status": "corrupt",
+            "path": str(path),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    if not isinstance(history, pd.DataFrame) or history.empty:
+        return None, {
+            "status": "corrupt",
+            "path": str(path),
+            "error": "缓存内容不是有效的历史表",
+        }
+
+    return history, {
+        "status": "ok",
+        "path": str(path),
+        "fetched_at": history.attrs.get("fetched_at"),
+        "fresh": bool(_cache_is_fresh(history)),
+    }
+
+
 def _cache_is_fresh(history):
     """判断缓存是否仍在有效期内。"""
     if history is None or history.empty:

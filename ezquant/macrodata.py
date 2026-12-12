@@ -38,6 +38,52 @@ def _read_json_cache(path, ttl=CACHE_TTL):
         return None
 
 
+def read_json_cache_local(path):
+    """纯本地读取缓存，忽略 TTL。
+
+    供 Streamlit 看板使用：缓存过期也照常返回，由调用方自行标注数据日期。
+    只读，不触发任何网络请求，也不写文件。
+    """
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return {
+            "fetched_at": payload.get("fetched_at"),
+            "data": payload.get("data"),
+        }
+    except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}", "path": str(path)}
+
+
+def get_macro_yield_data_local():
+    """纯本地读取国债收益率缓存；不联网。返回 (data, meta)。"""
+    cached = read_json_cache_local(CACHE_PATH)
+    if cached is None:
+        return None, {"status": "missing", "path": str(CACHE_PATH)}
+    if "error" in cached:
+        return None, {"status": "corrupt", **cached}
+    return cached["data"], {
+        "status": "ok",
+        "path": str(CACHE_PATH),
+        "fetched_at": cached.get("fetched_at"),
+    }
+
+
+def get_macro_margin_data_local():
+    """纯本地读取融资融券缓存；不联网。返回 (data, meta)。"""
+    cached = read_json_cache_local(MARGIN_CACHE_PATH)
+    if cached is None:
+        return None, {"status": "missing", "path": str(MARGIN_CACHE_PATH)}
+    if "error" in cached:
+        return None, {"status": "corrupt", **cached}
+    return cached["data"], {
+        "status": "ok",
+        "path": str(MARGIN_CACHE_PATH),
+        "fetched_at": cached.get("fetched_at"),
+    }
+
+
 def _write_json_cache(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     record = {
@@ -250,9 +296,19 @@ def series_percentile(series):
     return float((values <= values.iloc[-1]).mean() * 100)
 
 
-def get_ten_year_yield_frame(years=10, force_refresh=False):
-    """返回统一索引的中国和美国10年期收益率及利差。"""
-    data = get_macro_yield_data(force_refresh=force_refresh)
+def get_ten_year_yield_frame(years=10, force_refresh=False, local_only=False):
+    """返回统一索引的中国和美国10年期收益率及利差。
+
+    local_only=True 时只读本地缓存，绝不联网；缓存缺失返回空表。
+    """
+    if local_only:
+        data, meta = get_macro_yield_data_local()
+        if data is None:
+            raise LookupError(
+                f"本地暂无国债收益率缓存（{meta.get('path')}）"
+            )
+    else:
+        data = get_macro_yield_data(force_refresh=force_refresh)
 
     china = points_to_series(
         data.get("treasury_10y", []),
@@ -377,9 +433,19 @@ def get_macro_margin_data(force_refresh=False):
     return normalized
 
 
-def get_margin_frame(years=10, force_refresh=False):
-    """返回统一索引的融资余额、融券余额和融资额占流通市值。"""
-    data = get_macro_margin_data(force_refresh=force_refresh)
+def get_margin_frame(years=10, force_refresh=False, local_only=False):
+    """返回统一索引的融资余额、融券余额和融资额占流通市值。
+
+    local_only=True 时只读本地缓存，绝不联网；缓存缺失抛出 LookupError。
+    """
+    if local_only:
+        data, meta = get_macro_margin_data_local()
+        if data is None:
+            raise LookupError(
+                f"本地暂无融资融券缓存（{meta.get('path')}）"
+            )
+    else:
+        data = get_macro_margin_data(force_refresh=force_refresh)
 
     frame = pd.DataFrame(
         {

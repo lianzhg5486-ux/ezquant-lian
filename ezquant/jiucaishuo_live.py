@@ -1,6 +1,8 @@
 """韭圈儿性价比看板实时估值与回撤数据。"""
 
+import json
 import math
+from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
@@ -9,6 +11,12 @@ import requests
 
 
 API_BASE_URL = "https://ai2.jiucaishuo.com/api"
+
+# 本地缓存：由 tools/update_local_cache.py 写入，看板只读。
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CACHE_DIR = PROJECT_ROOT / "output" / "jiucaishuo_cache"
+VALUATION_CACHE_PATH = CACHE_DIR / "valuations.json"
+PERFORMANCE_CACHE_PATH = CACHE_DIR / "performance.json"
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -83,6 +91,68 @@ def normalize_index_code(code):
         if normalized.endswith(suffix) and len(normalized) > len(suffix):
             return normalized[:-len(suffix)]
     return normalized
+
+
+def _read_cache_file(path):
+    """读取本地 JSON 缓存；不存在返回 None，损坏返回 {"error": ...}。"""
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}", "path": str(path)}
+
+
+def save_valuation_cache(payload):
+    """把韭圈儿估值快照写入本地缓存（仅由数据更新程序调用）。"""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = VALUATION_CACHE_PATH.with_suffix(".json.tmp")
+    temp.write_text(
+        json.dumps(payload, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+    temp.replace(VALUATION_CACHE_PATH)
+    return VALUATION_CACHE_PATH
+
+
+def save_performance_cache(payload):
+    """把韭圈儿表现数据写入本地缓存（仅由数据更新程序调用）。"""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = PERFORMANCE_CACHE_PATH.with_suffix(".json.tmp")
+    temp.write_text(
+        json.dumps(payload, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+    temp.replace(PERFORMANCE_CACHE_PATH)
+    return PERFORMANCE_CACHE_PATH
+
+
+def get_jiucaishuo_index_valuations_local():
+    """纯本地读取韭圈儿估值缓存；绝不联网。返回 (valuations, meta)。"""
+    cached = _read_cache_file(VALUATION_CACHE_PATH)
+    if cached is None:
+        return {}, {"status": "missing", "path": str(VALUATION_CACHE_PATH)}
+    if "error" in cached:
+        return {}, {"status": "corrupt", **cached}
+    return cached.get("valuations", {}), {
+        "status": "ok",
+        "path": str(VALUATION_CACHE_PATH),
+        "fetched_at": cached.get("fetched_at"),
+    }
+
+
+def get_jiucaishuo_performance_local():
+    """纯本地读取韭圈儿表现缓存；绝不联网。返回 (performance, meta)。"""
+    cached = _read_cache_file(PERFORMANCE_CACHE_PATH)
+    if cached is None:
+        return {}, {"status": "missing", "path": str(PERFORMANCE_CACHE_PATH)}
+    if "error" in cached:
+        return {}, {"status": "corrupt", **cached}
+    return cached.get("performance", {}), {
+        "status": "ok",
+        "path": str(PERFORMANCE_CACHE_PATH),
+        "fetched_at": cached.get("fetched_at"),
+    }
 
 
 def _request_json(path, params=None, timeout=15):

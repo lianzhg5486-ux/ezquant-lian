@@ -19,8 +19,50 @@ ROE、股息率、估值状态。
 不要将当前估值回填到历史行情中用于回测。
 """
 
+import json
+from pathlib import Path
+
 import requests
 import pandas as pd
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DANJUAN_CACHE_DIR = PROJECT_ROOT / "output" / "danjuan_cache"
+DANJUAN_CACHE_PATH = DANJUAN_CACHE_DIR / "index_valuations.json"
+
+
+def read_cached_snapshot_local():
+    """纯本地读取蛋卷估值快照；无缓存或损坏返回空表，绝不联网。
+
+    只供 Streamlit 看板使用；缓存由 tools/update_local_cache.py 写入。
+    """
+    if not DANJUAN_CACHE_PATH.exists():
+        return pd.DataFrame()
+    try:
+        payload = json.loads(DANJUAN_CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return pd.DataFrame()
+
+    rows = payload.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows)
+
+
+def save_snapshot_cache(frame):
+    """把蛋卷估值快照写入本地缓存（仅由数据更新程序调用）。"""
+    DANJUAN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    record = {
+        "fetched_at": pd.Timestamp.now().isoformat(timespec="seconds"),
+        "rows": frame.to_dict(orient="records"),
+    }
+    temp = DANJUAN_CACHE_PATH.with_suffix(".json.tmp")
+    temp.write_text(
+        json.dumps(record, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+    temp.replace(DANJUAN_CACHE_PATH)
+    return DANJUAN_CACHE_PATH
 
 
 VALUATION_API_URL = (

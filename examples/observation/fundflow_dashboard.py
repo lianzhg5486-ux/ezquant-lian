@@ -22,20 +22,14 @@ import streamlit.components.v1 as components
 from plotly.subplots import make_subplots
 
 from ezquant.fundflow import (
-    ALL_FLOW_ETF_POOL,
     FLOW_ETF_POOLS,
-    DEFAULT_START,
-    get_flow_board,
-    get_flow_integrity,
-    build_flow_category_board,
     recent_flow_window,
     sort_interval_summary,
     summarize_recent_flow,
 )
 
 from ezquant.index_valuation_GPT import (
-    get_all_index_valuations as get_historical_index_valuations,
-    get_index_valuation_history,
+    get_index_valuation_history_local,
     INDEX_POOL,
 )
 from ezquant.industry_valuation import (
@@ -43,17 +37,15 @@ from ezquant.industry_valuation import (
     INDUSTRY_ORDER,
     get_industry_history,
     get_industry_summary,
-    get_industry_valuation_data,
+    get_industry_valuation_data_local,
 )
-from ezquant.valuation import (
-    get_all_index_valuations as get_danjuan_index_valuations,
-)
+# 蛋卷快照改为纯本地读取，见 _load_danjuan_snapshot_local()。
 from ezquant.jiucaishuo_live import (
     VALUE_BOARD_ADDITIONAL_INDEXES,
     VALUE_BOARD_DISPLAY_CODES,
     build_jiucaishuo_valuation_board,
-    get_jiucaishuo_index_valuations,
-    get_jiucaishuo_performance,
+    get_jiucaishuo_index_valuations_local,
+    get_jiucaishuo_performance_local,
     merge_valuation_sources,
     normalize_index_code,
 )
@@ -71,6 +63,7 @@ OUTPUT = ROOT / "output"
 DETAIL_CSV = OUTPUT / "宽基ETF_日度资金流.csv"
 CATEGORY_CSV = OUTPUT / "宽基ETF_指数分类日度资金流.csv"
 INTEGRITY_JSON = OUTPUT / "fundflow_integrity.json"
+STATUS_JSON = OUTPUT / "cache_status.json"
 
 st.set_page_config(
     page_title="宽基 ETF 资金流看板",
@@ -119,6 +112,53 @@ PLOTLY_CONFIG = {
         "zoomOut2d",
     ],
 }
+
+
+def _read_cache_status():
+    """纯本地读取更新状态文件；不存在返回 None。"""
+    if not STATUS_JSON.exists():
+        return None
+    try:
+        return json.loads(STATUS_JSON.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _render_cache_status():
+    """在侧栏展示本地缓存更新时间与状态（只读）。"""
+    status = _read_cache_status()
+
+    if status is None:
+        st.caption("尚未生成更新记录。请运行 python tools/update_local_cache.py")
+        return
+
+    if "error" in status:
+        st.caption(f"更新状态文件损坏：{status['error']}")
+        return
+
+    updated = status.get("updated_at") or "未知"
+    st.caption(f"最后更新：{updated}")
+
+    modules = status.get("modules") or {}
+    if not modules:
+        st.caption("暂无模块记录。")
+        return
+
+    labels = {
+        "flow": "资金流",
+        "broad": "宽基估值",
+        "industry": "行业估值",
+        "macro": "宏观",
+        "jiucaishuo": "性价比",
+        "danjuan": "蛋卷快照",
+    }
+    for key, info in modules.items():
+        state = info.get("status", "unknown")
+        icon = {"ok": "✅", "partial": "⚠️", "failed": "❌"}.get(state, "•")
+        data_until = info.get("data_until") or "—"
+        st.caption(
+            f"{icon} {labels.get(key, key)}：数据截至 {data_until}"
+        )
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -328,30 +368,7 @@ def cached_load(path_text, modified_time):
     return load_csv(Path(path_text))
 
 
-def save_flow_integrity(detail):
-    """把本轮采集的完整性信息写到独立 JSON，供后续打开看板时读取。
-
-    该文件与资金流 CSV 分离，不改变 CSV 的列结构，也不影响缓存目录。
-    """
-    integrity = get_flow_integrity(detail)
-    if not integrity:
-        return
-
-    payload = {
-        "saved_at": dt.datetime.now().isoformat(timespec="seconds"),
-        "total": integrity.get("total"),
-        "success_count": integrity.get("success_count"),
-        "failed_count": integrity.get("failed_count"),
-        "complete": integrity.get("complete"),
-        "failures": integrity.get("failures", []),
-    }
-    try:
-        INTEGRITY_JSON.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except OSError as exc:
-        print(f"[资金流] 完整性信息写入失败：{exc}")
+# 完整性 JSON 由 tools/update_local_cache.py 写入，看板只读不写。
 
 
 @st.cache_data(show_spinner=False)
@@ -397,28 +414,8 @@ def render_flow_integrity_notice(integrity, label="全部合计"):
             )
 
 
-def save_latest_data():
-    """更新资金流数据并保存 CSV。"""
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-
-    detail = get_flow_board(
-        etf_pool=ALL_FLOW_ETF_POOL,
-        start=DEFAULT_START,
-        include_total=True,
-        sh_max_workers=1,
-        sh_request_interval=1.0,
-        sh_max_retries=3,
-    )
-
-    category = build_flow_category_board(
-        detail.drop(columns=["合计"], errors="ignore")
-    )
-
-    detail.to_csv(DETAIL_CSV, encoding="utf-8-sig")
-    category.to_csv(CATEGORY_CSV, encoding="utf-8-sig")
-    save_flow_integrity(detail)
-
-    return detail, category
+# 看板不执行任何数据采集：资金流 CSV 由 tools/update_local_cache.py 生成。
+# 此函数仅保留给更新程序导入使用，看板内不调用。
 
 
 def filter_date(df, date_range):
@@ -542,26 +539,23 @@ def render_interval_summary_table(
 
 def render_macro_treasury_page():
     """在同一页平铺展示国债收益率相关的三张子图。"""
-    refresh = st.button(
-        "🔄 刷新宏观收益率",
-        use_container_width=True,
-        key="refresh_macro_yields",
-    )
-
     try:
-        frame, source = get_ten_year_yield_frame(
-            years=10,
-            force_refresh=refresh,
-        )
+        frame, source = get_ten_year_yield_frame(years=10, local_only=True)
+    except LookupError as exc:
+        st.warning(f"{exc}。请先运行：python tools/update_local_cache.py")
+        return
     except Exception as exc:
-        st.error(f"宏观收益率数据获取失败：{exc}")
+        st.error(f"本地国债收益率缓存读取失败：{exc}")
         return
 
     if frame.empty:
-        st.warning("当前没有可展示的国债收益率数据。")
+        st.warning("本地国债收益率缓存为空。")
         return
 
-    st.caption(f"数据源：{source}；近10年交易日序列")
+    st.caption(
+        f"数据源：{source}（本地缓存）；近10年交易日序列。"
+        f"本页只读本地缓存，不联网更新。"
+    )
 
     render_ten_year_yield_section(frame)
     st.divider()
@@ -805,20 +799,17 @@ def render_us_cn_yield_section(frame):
 
 def render_macro_margin_page():
     """在同一页平铺展示融资融券的两张子图。"""
-    refresh = st.button(
-        "🔄 刷新融资融券数据",
-        use_container_width=True,
-        key="refresh_macro_margin",
-    )
-
     try:
-        frame, source = get_margin_frame(years=10, force_refresh=refresh)
+        frame, source = get_margin_frame(years=10, local_only=True)
+    except LookupError as exc:
+        st.warning(f"{exc}。请先运行：python tools/update_local_cache.py")
+        return
     except Exception as exc:
-        st.error(f"融资融券数据获取失败：{exc}")
+        st.error(f"本地融资融券缓存读取失败：{exc}")
         return
 
     if frame.empty:
-        st.warning("当前没有可展示的融资融券数据。")
+        st.warning("本地融资融券缓存为空。")
         return
 
     margin_configs = {
@@ -1662,6 +1653,11 @@ with st.sidebar:
     index_view = None
     market_area = None
 
+    # 本地缓存更新状态（由 tools/update_local_cache.py 写入，看板只读）。
+    st.divider()
+    st.subheader("📅 本地数据状态")
+    _render_cache_status()
+
     if selected_section == "指数看板":
         st.subheader("指数看板")
         st.radio(
@@ -1693,53 +1689,9 @@ def render_flow_tab(sidebar_controls):
 
         st.header("⚙️ 数据与筛选")
 
-        if st.button(
-            "🔄 更新资金流数据",
-            type="primary",
-            use_container_width=True,
-        ):
-            try:
-                with st.spinner("正在更新历史资金流数据，请稍候……"):
-                    detail, _ = save_latest_data()
-
-                cached_load.clear()
-
-                valid = detail.dropna(how="all")
-                if valid.empty:
-                    st.warning(
-                        "本次采集没有取到任何有效资金流数据，请查看终端日志。"
-                    )
-                else:
-                    last = valid.index.max()
-                    expected = detail.index.max()
-                    if last < expected:
-                        st.warning(
-                            f"本次采集完成，但 {expected:%Y-%m-%d} 没有取到数据；"
-                            f"有数据的最后一天为 {last:%Y-%m-%d}。"
-                        )
-                    else:
-                        st.success(
-                            f"本次采集完成，数据截至 {last:%Y-%m-%d}"
-                        )
-
-                integrity = get_flow_integrity(detail)
-                if integrity and not integrity.get("complete"):
-                    st.warning(
-                        f"本次采集不完整：成功 {integrity['success_count']}"
-                        f"/{integrity['total']} 只 ETF，"
-                        f"失败 {integrity['failed_count']} 只；"
-                        "合计与分类合计仅为部分数据，详见页面顶部提示。"
-                    )
-
-                st.rerun()
-
-            except Exception as exc:
-                st.error(f"本次采集未完成：{exc}")
-                st.exception(exc)
-
         st.caption(
-            "优先复用本地缓存；已结束月份仅在缓存未覆盖所需交易日时才重新请求，"
-            "当前自然月每次都会重新请求。"
+            "本看板只读取本地缓存，不联网、不更新数据。"
+            "如需更新，请在终端运行：python tools/update_local_cache.py"
         )
 
         st.divider()
@@ -2129,39 +2081,94 @@ def render_flow_tab(sidebar_controls):
         " × 当日单位净值 ÷ 1e8。"
         "该指标为估算值，不等同于交易所公布的官方净申赎金额。"
     )
+def _load_broad_valuation_summary():
+    """从本地 PE/PB 历史缓存汇总最新估值（纯本地，不联网）。
+
+    返回 (DataFrame, meta)：DataFrame 列与旧汇总表兼容
+    （name / PE / PE_percentile / PE_avg / PB / PB_percentile / PB_avg /
+    valuation_date），meta 为每个指数的缓存状态。
+    """
+    rows = []
+    meta = {}
+
+    for index_name in INDEX_POOL:
+        row = {"name": index_name}
+        status = {"status": "ok", "fresh": True}
+
+        for metric in ("PE", "PB"):
+            history, info = get_index_valuation_history_local(
+                index_name, metric=metric
+            )
+            if info.get("status") != "ok" or history is None:
+                status["status"] = info.get("status", "missing")
+                status["fresh"] = False
+                continue
+
+            if not info.get("fresh", False):
+                status["fresh"] = False
+
+            series = pd.to_numeric(
+                history["value"], errors="coerce"
+            ).dropna()
+            if series.empty:
+                continue
+
+            current = float(series.iloc[-1])
+            row[metric] = round(current, 4)
+            row[f"{metric}_percentile"] = round(
+                float((series < current).mean() * 100), 2
+            )
+            row[f"{metric}_avg"] = round(float(series.mean()), 4)
+            row["valuation_date"] = pd.to_datetime(
+                history["date"].iloc[-1]
+            ).date()
+
+        meta[index_name] = status
+        if len(row) > 1:
+            rows.append(row)
+
+    if not rows:
+        return pd.DataFrame(), meta
+
+    columns = [
+        "name", "PE", "PE_percentile", "PE_avg",
+        "PB", "PB_percentile", "PB_avg", "valuation_date",
+    ]
+    frame = pd.DataFrame(rows)
+    for column in columns:
+        if column not in frame.columns:
+            frame[column] = pd.NA
+    return frame[columns], meta
+
+
 def render_valuation_tab():
     st.subheader("宽基指数估值")
 
-    force_refresh = st.button(
-        "🔄 刷新估值数据",
-        use_container_width=True,
-        key="refresh_broad_valuation",
+    st.caption(
+        "本页只读取本地 PE/PB 历史缓存，不联网、不更新数据。"
+        "如需更新，请在终端运行：python tools/update_local_cache.py"
     )
 
-    @st.cache_data(show_spinner="正在加载指数估值...", ttl=3600)
-    def load_valuations():
-        return get_historical_index_valuations(
-            force_refresh=False
+    # 从本地 PE/PB 缓存汇总最新估值（纯本地，绝不联网）。
+    df_val, valuation_meta = _load_broad_valuation_summary()
+
+    if df_val is None or df_val.empty:
+        st.warning(
+            "本地暂无宽基指数估值缓存。"
+            "请先运行：python tools/update_local_cache.py"
         )
+        return
 
-    try:
-        # 点击刷新按钮时，清除 Streamlit 的汇总结果缓存。
-        # 然后重新执行底层函数，强制更新本地 PE/PB 历史缓存。
-        if force_refresh:
-            load_valuations.clear()
-
-            with st.spinner("正在刷新八大指数 PE/PB 历史估值..."):
-                df_val = get_historical_index_valuations(
-                    force_refresh=True,
-                    allow_stale=True,
-                    continue_on_error=True,
-                )
-        else:
-            df_val = load_valuations()
-
-    except Exception as e:
-        st.error(f"获取估值数据失败：{e}")
-        st.stop()
+    stale_names = [
+        name
+        for name, meta in valuation_meta.items()
+        if meta.get("status") != "ok" or not meta.get("fresh", False)
+    ]
+    if stale_names:
+        st.info(
+            "以下指数的本地缓存可能不是最新（仍按本地数据展示）："
+            + "、".join(stale_names)
+        )
 
 
     # ============================================================
@@ -2333,14 +2340,15 @@ def render_valuation_tab():
 
         return fig
 
-    # 一次性预取全部宽基指数的 PE/PB 历史，避免逐图重复读取缓存。
-    histories = {
-        index_name: {
-            metric: get_index_valuation_history(index_name, metric=metric)
-            for metric in ("PE", "PB")
-        }
-        for index_name in INDEX_POOL
-    }
+    # 一次性预取全部宽基指数的 PE/PB 历史（纯本地缓存，不联网）。
+    histories = {}
+    for index_name in INDEX_POOL:
+        histories[index_name] = {}
+        for metric in ("PE", "PB"):
+            history, info = get_index_valuation_history_local(
+                index_name, metric=metric
+            )
+            histories[index_name][metric] = history
 
     # 按 INDEX_POOL 顺序展示全部宽基指数
     for index_name, index_code in INDEX_POOL.items():
@@ -2489,36 +2497,40 @@ def _make_industry_valuation_chart(
 
 
 def _load_industry_page_snapshot(button_key):
-    refresh = st.button(
-        "🔄 刷新行业估值缓存",
-        use_container_width=True,
-        key=button_key,
-    )
-    if refresh:
-        load_industry_valuation_snapshot.clear()
+    # 看板不再提供数据更新入口：行业估值缓存由 tools/update_local_cache.py 更新。
+    # 只读本地 snapshot.json，绝不联网。
+    snapshot, meta = get_industry_valuation_data_local()
 
-    try:
-        with st.spinner("正在读取行业指数估值..."):
-            snapshot = (
-                get_industry_valuation_data(force_refresh=True)
-                if refresh
-                else load_industry_valuation_snapshot()
+    if snapshot is None:
+        if meta.get("status") == "corrupt":
+            st.error(
+                f"行业估值缓存损坏：{meta.get('path')}\n{meta.get('error')}"
             )
-    except Exception as exc:
-        st.error(f"获取行业指数估值失败：{exc}")
-        st.stop()
+        else:
+            st.warning(
+                "本地暂无行业指数估值缓存。"
+                "请先运行：python tools/update_local_cache.py"
+            )
+        return None
 
     st.caption(
-        "数据源：目标站行业指数估值接口；本地缓存优先。"
-        f"数据截至 {snapshot.get('api', {}).get('data_as_of', '未知')}。"
+        "数据源：本地缓存（output/industry_valuation_cache/snapshot.json）。"
+        f"数据截至 {snapshot.get('api', {}).get('data_as_of', '未知')}；"
+        f"缓存写入于 {meta.get('fetched_at', '未知')}。"
     )
+    if not meta.get("fresh", False):
+        st.info(
+            "本地行业估值缓存已超过有效期，仍按本地数据展示，不会自动联网更新。"
+        )
     return snapshot
 
 
 def render_industry_valuation():
     """行业指数估值：顶部估值表 + 下方全部行业 PE/PB 十年走势（一行两列）。"""
     st.subheader("行业指数估值")
-    snapshot = _load_industry_page_snapshot("refresh_industry_valuation")
+    snapshot = _load_industry_page_snapshot("industry_valuation")
+    if snapshot is None:
+        return
 
     # 顶部：行业指数估值表
     st.markdown("### 行业指数估值表")
@@ -2659,59 +2671,69 @@ def _render_industry_table(snapshot):
     )
 
 
+def _load_danjuan_snapshot_local():
+    """纯本地读取蛋卷估值快照；无缓存返回空表，绝不联网。
+
+    蛋卷快照目前没有独立磁盘缓存，若不存在则返回空 DataFrame，
+    由 merge_valuation_sources 退化为仅使用韭圈儿数据。
+    """
+    try:
+        from ezquant.valuation import read_cached_snapshot_local
+    except ImportError:
+        return pd.DataFrame()
+    try:
+        cached = read_cached_snapshot_local()
+    except Exception:
+        return pd.DataFrame()
+    return cached if isinstance(cached, pd.DataFrame) else pd.DataFrame()
+
+
 def render_value_tab():
-    refresh_jiucaishuo = st.button(
-        "🔄 刷新韭圈儿估值与回撤",
-        use_container_width=True,
-        key="refresh_jiucaishuo_valuation",
+    st.caption(
+        "本页只读取本地缓存（output/jiucaishuo_cache/），不联网、不更新数据。"
+        "如需更新，请在终端运行：python tools/update_local_cache.py"
     )
 
-    @st.cache_data(show_spinner=False, ttl=3600)
-    def load_jiucaishuo_valuations(index_codes):
-        return get_jiucaishuo_index_valuations(index_codes)
+    # 纯本地读取韭圈儿估值与表现缓存，绝不联网。
+    valuation_data, valuation_meta = get_jiucaishuo_index_valuations_local()
+    performance_data, performance_meta = get_jiucaishuo_performance_local()
 
-    @st.cache_data(show_spinner=False, ttl=3600)
-    def load_jiucaishuo_performance(code):
-        return get_jiucaishuo_performance(code, period="y10")
+    if valuation_meta.get("status") == "corrupt":
+        st.error(
+            f"韭圈儿估值缓存损坏：{valuation_meta.get('path')}\n"
+            f"{valuation_meta.get('error')}"
+        )
+        return
+    if not valuation_data:
+        st.warning(
+            "本地暂无韭圈儿估值缓存。"
+            "请先运行：python tools/update_local_cache.py"
+        )
+        return
 
-    @st.cache_data(show_spinner=False, ttl=3600)
-    def load_danjuan_valuations():
-        return get_danjuan_index_valuations()
+    st.caption(
+        f"本地缓存写入于 {valuation_meta.get('fetched_at', '未知')}；"
+        "不联网更新。"
+    )
 
-    try:
-        if refresh_jiucaishuo:
-            load_jiucaishuo_valuations.clear()
-            load_jiucaishuo_performance.clear()
-            load_danjuan_valuations.clear()
+    # 蛋卷快照同样只读本地缓存；缺失时按空表处理（不联网）。
+    danjuan_data = _load_danjuan_snapshot_local()
 
-        with st.spinner("正在获取韭圈儿估值与回撤数据..."):
-            valuation_data = load_jiucaishuo_valuations(
-                tuple(VALUE_BOARD_INDEX_POOL.values())
-            )
-    except (RuntimeError, ValueError) as exc:
-        st.error(f"获取韭圈儿估值失败：{exc}")
-    else:
-        try:
-            danjuan_data = load_danjuan_valuations()
-        except (RuntimeError, ValueError) as exc:
-            danjuan_data = pd.DataFrame()
-            st.warning(f"蛋卷回退估值获取失败，将仅显示韭圈儿数据：{exc}")
-
+    if True:
         board_valuations = merge_valuation_sources(
             VALUE_BOARD_INDEX_POOL,
             valuation_data,
             danjuan_data,
             VALUE_BOARD_DISPLAY_CODES,
         )
-        performance_data = {}
+        performance_data = {
+            code: value for code, value in performance_data.items()
+        }
         performance_errors = []
-        for index_name, index_code in VALUE_BOARD_INDEX_POOL.items():
-            try:
-                performance_data[normalize_index_code(index_code)] = (
-                    load_jiucaishuo_performance(index_code)
-                )
-            except (RuntimeError, ValueError) as exc:
-                performance_errors.append(f"{index_name}：{exc}")
+        if performance_meta.get("status") != "ok":
+            performance_errors.append(
+                f"本地表现缓存{performance_meta.get('status')}"
+            )
 
         valuation_board = build_jiucaishuo_valuation_board(
             VALUE_BOARD_INDEX_POOL,
