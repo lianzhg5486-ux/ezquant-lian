@@ -1,13 +1,12 @@
 """
 GitHub 一键上传脚本
 ==================
-放在项目根目录（与 README.md、requirements.txt 同级）。
+位于 tools/ 目录；需在项目根目录（与 README.md、requirements.txt 同级）执行。
 
 使用方法：
-1. 保存本文件为 upload_github.py
-2. 在 VS Code 终端进入项目根目录
-3. 执行：python upload_github.py
-4. 输入本次修改说明，脚本会自动执行 git add、git commit、git push
+1. 在 VS Code 终端进入项目根目录
+2. 执行：python tools/upload_github.py
+3. 输入本次修改说明，脚本会自动执行 git add、git commit、git push
 
 注意：
 - 脚本会提交当前项目中所有未被 .gitignore 排除的改动。

@@ -1,6 +1,10 @@
 
 import requests
 import json
+from pathlib import Path
+
+OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output" / "debug"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 url = "https://danjuanfunds.com/djapi/index_eva/detail/SZ399975"
 
@@ -34,7 +38,7 @@ def inspect(label, params=None):
         print("顶层字段:", list(data.keys()))
 
         # 完整保存原始响应
-        filename = (
+        filename = OUTPUT_DIR / (
             "danjuan_detail.json"
             if not params
             else f"danjuan_detail_{list(params.keys())[0]}.json"

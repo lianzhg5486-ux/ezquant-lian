@@ -1,0 +1,11 @@
+1. 安装依赖：pip install -r requirements.txt
+2. 启动看板：streamlit run examples/observation/fundflow_dashboard.py
+3. 浏览器打开 Streamlit 显示的本地地址，通常为 http://localhost:8501。
+
+首次使用：点击左侧「更新资金流数据」采集历史数据。
+日常使用：看板先读取 output/ 下的 CSV；需要更新时点击「更新资金流数据」。
+历史完整月份继续读取缓存，当前自然月重新请求并覆盖缓存。
+图表支持悬停、缩放、日期筛选、日度数据查看和 CSV 下载。
+若本轮有 ETF 采集失败，看板顶部会提示「数据不完整」并列出失败清单，
+此时的合计与分类合计仅为部分数据，不代表全市场总额。
+PNG 原有脚本不受影响。建议本地验证后再提交 GitHub。

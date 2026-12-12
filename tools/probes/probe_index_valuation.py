@@ -3,26 +3,32 @@
 ===========================
 
 运行：
-    python tools/test_index_valuation.py
+    python tools/probes/probe_index_valuation.py
 
 说明：
     需要联网；首次运行会请求 6 次估值历史接口（3 个指数 × PE/PB）。
     不写任何文件，只在终端打印结果并做基本校验。
+
+    数据源为 ezquant.index_valuation_GPT（新版模块），
+    旧版 ezquant.index_valuation 已随技术分析等模块退出项目。
 """
 
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pandas as pd
 
-from ezquant.index_valuation import (
-    get_all_index_valuations,
+from ezquant.index_valuation_GPT import (
     get_index_valuation,
     get_index_valuation_history,
     resolve_index,
 )
+
+
+# 新版模块默认覆盖 8 个宽基指数；探针仍只校验这三个代表性指数。
+PROBE_INDEXES = ("沪深300", "创业板", "中证1000")
 
 
 DISPLAY_COLUMNS = {
@@ -73,7 +79,9 @@ def print_summary(df, title):
 def check_summary(df):
     """基本数据校验。"""
 
-    assert len(df) == 3, f"预期 3 个指数，实际 {len(df)} 个"
+    assert len(df) == len(PROBE_INDEXES), (
+        f"预期 {len(PROBE_INDEXES)} 个指数，实际 {len(df)} 个"
+    )
 
     numeric = [
         "PE", "PB",
@@ -102,8 +110,9 @@ def main():
     for item in ["沪深300", "创业板", "399006", "000852.SH"]:
         print(f"{item:>12} -> {resolve_index(item)}")
 
-    # 2. 三大指数汇总
-    summary = get_all_index_valuations()
+    # 2. 三大指数汇总（新版模块默认覆盖 8 个指数，这里只取探针关注的 3 个）
+    frames = [get_index_valuation(name) for name in PROBE_INDEXES]
+    summary = pd.concat(frames, ignore_index=True)
     print_summary(summary, "沪深300 / 创业板指 / 中证1000 近10年估值")
     check_summary(summary)
     print("\n数据区间：",

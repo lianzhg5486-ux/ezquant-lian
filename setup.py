@@ -8,14 +8,14 @@ with open("requirements.txt", "r", encoding="utf-8") as f:
 
 setup(
     name="ezquant",
-    version="0.1.0",
+    version="0.2.0",
     author="",
     author_email="",
-    description="轻量级A股量化投资工具包 - 简单易用的量化投资工具",
+    description="A股 ETF 资金流研究平台 - 资金流、指数估值与性价比、宏观环境",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/lianzhg5486-ux/ezquant-lian",
-    packages=find_packages(),
+    packages=find_packages(exclude=["tests", "tests.*"]),
     python_requires=">=3.8",
     install_requires=requirements,
     classifiers=[
@@ -31,5 +31,5 @@ setup(
         "Programming Language :: Python :: 3.12",
         "Topic :: Office/Business :: Financial :: Investment",
     ],
-    keywords="quant trading A-share ETF backtest investment 量化 投资 回测",
+    keywords="A-share ETF fund flow valuation investment 资金流 估值",
 )

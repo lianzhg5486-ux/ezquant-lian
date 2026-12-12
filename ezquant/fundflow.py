@@ -12,6 +12,8 @@ ETF 资金流看板模块
 - 交易日历：fund_etf_hist_sina
 
 历史数据缓存于 output/fundflow_cache。空数据和失败请求不会写入缓存。
+无效净值（0 或负数）统一按缺失值存为 NaN，资金流缺失日期也保持 NaN，
+曲线端直接跳过这些日期，避免把空数据画成 0 造成误差。
 ############六个模块:ETF池与基础配置\基础工具与缓存\获取基金份额\获取单位净值\计算每只ETF的每日资金流\汇总资金流看板数据
 """
 
@@ -48,7 +50,7 @@ A500_FLOW_ETF_POOL = {
 }
 CHINEXT_FLOW_ETF_POOL = {
     f"创业板-{code}": code
-    for code in ["159915", "159952", "159977", "159948", "159957"]
+    for code in ["159915", "159952", "159977", "159948", "159957", "159205"]
 }
 CHINEXT50_FLOW_ETF_POOL = {
     f"创业板50-{code}": code for code in ["159949", "159682"]
@@ -91,7 +93,7 @@ DEFAULT_START = "2020-01-01" #默认历史数据起始日期
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "output" / "fundflow_cache" #保存已经获取的历史数据
 # 资金流计算公式版本。
 # 修改资金流计算口径时，将版本号加 1，旧缓存会自动重新计算。
-FLOW_CACHE_VERSION = 1
+FLOW_CACHE_VERSION = 2
 
 # 上交所接口采用全局串行节流，避免多线程同时发起请求。
 _SSE_REQUEST_LOCK = threading.Lock()
@@ -283,7 +285,14 @@ def fetch_share_snapshots_sh(#每天上交所全市场的数据
                 with _SSE_REQUEST_LOCK:
                     if request_interval and request_interval > 0:
                         time.sleep(float(request_interval))#让程序暂停指定秒数
-                    raw = ak.fund_etf_scale_sse(date=date.replace("-", ""))#fund_etf_scale_sse，它的用途是获取指定交易日上交所全市场 ETF 份额数据
+                    try:
+                        raw = ak.fund_etf_scale_sse(date=date.replace("-", ""))#fund_etf_scale_sse，它的用途是获取指定交易日上交所全市场 ETF 份额数据
+                    except (KeyError, IndexError) as exc:
+                        # akshare 在交易所尚未发布该日数据时，
+                        # 会对空表取列名并抛出 KeyError。
+                        raise ValueError(
+                            "交易所尚未发布该日份额数据（接口返回空表）"
+                        ) from exc
 
                 if raw is None or raw.empty:#检查返回的数据，并规范基金代码
                     raise ValueError("接口返回空数据")
@@ -308,7 +317,8 @@ def fetch_share_snapshots_sh(#每天上交所全市场的数据
                         if retry_backoff else 2
                     )
                     print(
-                        f"[资金流] {date} 上交所请求第 {attempt} 次失败：{exc}；"
+                        f"[资金流] {date} 上交所快照："
+                        f"第 {attempt}/{total_attempts} 次请求失败：{exc}；"
                         f"{wait} 秒后重试"
                     )
                     time.sleep(wait)
@@ -317,8 +327,9 @@ def fetch_share_snapshots_sh(#每天上交所全市场的数据
 
     if missing:#这部分涉及 Python 的多线程知识
         print(
-            f"[资金流] 上交所快照：缓存命中 {len(snapshots)} 天，"
-            f"待请求 {len(missing)} 天；串行节流，失败最多重试{max_retries}次"
+            f"[资金流] 上交所快照：本地缓存命中 {len(snapshots)} 天，"
+            f"待请求 {len(missing)} 天；请求串行执行，"
+            f"单次失败最多重试 {max_retries} 次"
         )
         # max_workers保留在公开接口中，但请求函数内部有全局锁，
         # 实际网络请求仍串行，避免并发触发服务端限流。
@@ -330,7 +341,11 @@ def fetch_share_snapshots_sh(#每天上交所全市场的数据
                     snapshots[date] = result
                 else:
                     snapshots[date] = None
-                    print(f"[资金流] {date} 上交所快照最终失败：{result}")
+                    print(
+                        f"[资金流] {date} 上交所快照："
+                        f"重试后仍失败，未写入缓存，"
+                        f"该日按缺失值处理：{result}"
+                    )
 
     success_count = sum(
         isinstance(snapshots.get(d), pd.DataFrame) and not snapshots[d].empty
@@ -339,8 +354,9 @@ def fetch_share_snapshots_sh(#每天上交所全市场的数据
     failed_count = len(dates) - success_count
     if failed_count:
         print(
-            f"[资金流] 上交所快照本轮结果：成功 {success_count} 天，"
-            f"缺失/失败 {failed_count} 天；失败日期不会缓存，下次运行可补抓"
+            f"[资金流] 上交所快照本轮：可用 {success_count} 天"
+            f"（含本地缓存），失败 {failed_count} 天；"
+            f"失败日期按缺失值处理，不写入缓存，下次运行会重试"
         )
     return snapshots
 
@@ -378,8 +394,9 @@ def get_share_sz_raw(dates, cache_dir=None):
     2. 历史月份只有在缓存覆盖本次需要的全部交易日时才复用。
     3. 缓存缺少所需日期时，重新请求该自然月数据。
     4. 当前月份每次运行都尝试刷新。
-    5. 刷新失败时，只有旧缓存覆盖本次所需日期，才允许兜底。
+    5. 刷新失败时，旧缓存能覆盖的日期照常使用。
     6. 只将字段完整、日期覆盖合格的数据写入缓存。
+    7. 仍然缺失的日期按缺失值处理，不中断计算。
     """
     ak = _get_akshare()
 
@@ -505,8 +522,8 @@ def get_share_sz_raw(dates, cache_dir=None):
             frames.append(cached)
             print(
                 f"[资金流] 深交所份额 {period}："
-                f"使用缓存，覆盖本次所需 "
-                f"{len(expected_dates)} 个交易日"
+                f"本地缓存已覆盖本次需要的 "
+                f"{len(expected_dates)} 个交易日，未请求接口"
             )
             continue
 
@@ -568,9 +585,9 @@ def get_share_sz_raw(dates, cache_dir=None):
                     wait = (2, 5)[attempt - 1]
 
                     print(
-                        f"[资金流] 深交所份额 {period} "
-                        f"第{attempt}次请求失败：{exc}；"
-                        f"{wait}秒后重试"
+                        f"[资金流] 深交所份额 {period}："
+                        f"第 {attempt}/3 次尝试未通过：{exc}；"
+                        f"{wait} 秒后重试"
                     )
                     time.sleep(wait)
 
@@ -581,10 +598,9 @@ def get_share_sz_raw(dates, cache_dir=None):
 
             print(
                 f"[资金流] 深交所份额 {period}："
-                f"更新成功，获取 {len(raw)} 行，"
-                f"已写入月缓存"
+                f"接口返回 {len(raw)} 行，覆盖本次需要的 "
+                f"{len(expected_dates)} 个交易日，已写入月缓存"
             )
-
             time.sleep(0.3)
             continue
 
@@ -594,8 +610,9 @@ def get_share_sz_raw(dates, cache_dir=None):
 
             print(
                 f"[资金流] 深交所份额 {period}："
-                f"刷新失败，使用已有缓存兜底。"
-                f"本次请求错误：{last_error}"
+                f"本次接口未能提供全部所需日期，改用本地缓存"
+                f"（缓存已覆盖本次需要的全部交易日）。"
+                f"接口错误：{last_error}"
             )
         else:
             missing_dates = [
@@ -607,30 +624,36 @@ def get_share_sz_raw(dates, cache_dir=None):
                 (str(period), last_error, missing_dates)
             )
 
+            frames.append(cached)
+
             print(
                 f"[资金流] 深交所份额 {period}："
-                f"刷新失败且缓存不完整，"
-                f"缺少日期：{', '.join(missing_dates[:10])}"
+                f"本次接口未能提供全部所需日期，本地缓存也未覆盖，"
+                f"这些日期按缺失处理：{', '.join(missing_dates[:10])}"
             )
 
-    # ---------- 6. 检查月份是否全部成功 ----------
+    # ---------- 6. 汇总未取全的日期 ----------
     if failed_months:
         details = []
 
         for month, error, missing_dates in failed_months:
             details.append(
-                f"{month}：{error}；"
-                f"缺少日期：{', '.join(missing_dates[:10])}"
+                f"{month} 缺少 {', '.join(missing_dates[:10])}"
+                f"（接口错误：{error}）"
             )
 
-        raise RuntimeError(
-            "深交所份额数据存在未获取成功的月份，"
-            "为避免使用不完整数据，本次停止计算："
+        print(
+            "[资金流] 深交所份额未能取全，"
+            "这些日期按缺失值处理，其余日期照常计算："
             + " | ".join(details)
         )
 
     if not frames:
-        raise ValueError("深交所份额接口没有取得有效数据")
+        print(
+            "[资金流] 深交所份额接口没有取得任何有效数据，"
+            "本次深市 ETF 的资金流按缺失值处理"
+        )
+        return pd.DataFrame(columns=list(required))
 
     # ---------- 7. 合并并返回 ----------
     result = pd.concat(
@@ -645,7 +668,7 @@ def get_share_sz_raw(dates, cache_dir=None):
         result["日期"].isin(dates)
     ].copy()
 
-    # 再次检查合并结果，防止某个月数据遗漏。
+    # 合并后仍缺失的日期只提示，不中断计算。
     available_dates = set(result["日期"])
     missing_dates = [
         d for d in dates
@@ -653,8 +676,9 @@ def get_share_sz_raw(dates, cache_dir=None):
     ]
 
     if missing_dates:
-        raise RuntimeError(
-            "深交所份额数据合并后仍缺少交易日："
+        print(
+            "[资金流] 深交所份额合并后仍缺少交易日，"
+            "这些日期按缺失值处理："
             + ", ".join(missing_dates[:20])
         )
 
@@ -729,6 +753,9 @@ def get_etf_nav(code, start, end, cache_dir=None):
                 return pd.Series(dtype=float, name="单位净值")
             data = data["单位净值"]
 
+        # 清洗过程会丢失 attrs，这里先保存再还原。
+        preserved = dict(getattr(data, "attrs", {}) or {})
+
         result = data.copy()
         result.index = pd.to_datetime(
             result.index, errors="coerce"
@@ -736,9 +763,12 @@ def get_etf_nav(code, start, end, cache_dir=None):
         result = result[~result.index.isna()]
         result.index = result.index.strftime("%Y-%m-%d")
         result = pd.to_numeric(result, errors="coerce")
+        # 0 或负数不是有效净值，统一按缺失值处理，避免缓存被当成 0。
+        result = result.where(result > 0)
         result = result[~result.index.duplicated(keep="last")]
         result = result.sort_index()
         result.name = "单位净值"
+        result.attrs.update(preserved)
         return result
 
     # 读取新版单文件缓存。
@@ -756,33 +786,48 @@ def get_etf_nav(code, start, end, cache_dir=None):
             legacy_series.append(old_data)
 
     if legacy_series:
+        cached_attrs = dict(cached.attrs)
         cached = pd.concat(
             [cached] + legacy_series
         )
         cached = cached[
             ~cached.index.duplicated(keep="last")
         ].sort_index()
+        cached.attrs.update(cached_attrs)
 
-    # 确定本次真正需要请求的日期区间。
+    # 确定本次真正需要请求的日期区间，并记录每个区间的用途。
     request_ranges = []
 
+    # 之前已确认过「上市前没有更早净值」，就不再重复请求历史前段。
+    earliest_confirmed = bool(
+        cached.attrs.get("nav_earliest_confirmed")
+    )
+
     if cached.empty:
-        request_ranges.append((start_date, end_date))
+        request_ranges.append((start_date, end_date, "本地无缓存"))
     else:
         cached_start = pd.Timestamp(cached.index.min())
         cached_end = pd.Timestamp(cached.index.max())
 
         # 请求区间与已有缓存完全不重叠。
         if end_date < cached_start or start_date > cached_end:
-            request_ranges.append((start_date, end_date))
+            request_ranges.append(
+                (start_date, end_date, "与本地缓存不重叠")
+            )
         else:
             # 缓存缺少历史前段。
-            if start_date < cached_start:
+            if start_date < cached_start and not earliest_confirmed:
                 left_end = min(
                     end_date,
                     cached_start + pd.Timedelta(days=7)
                 )
-                request_ranges.append((start_date, left_end))
+                request_ranges.append(
+                    (
+                        start_date,
+                        left_end,
+                        "缓存起点晚于请求起点，尝试补取更早数据",
+                    )
+                )
 
             # 缓存缺少最新后段，向前重叠7天。
             if end_date > cached_end:
@@ -790,7 +835,13 @@ def get_etf_nav(code, start, end, cache_dir=None):
                     start_date,
                     cached_end - pd.Timedelta(days=7)
                 )
-                request_ranges.append((right_start, end_date))
+                request_ranges.append(
+                    (
+                        right_start,
+                        end_date,
+                        "缓存末尾前7天起，覆盖刷新并补取新增日期",
+                    )
+                )
 
             # 缓存已覆盖整个区间，只刷新最后7天。
             if not request_ranges:
@@ -798,12 +849,17 @@ def get_etf_nav(code, start, end, cache_dir=None):
                     start_date,
                     end_date - pd.Timedelta(days=7)
                 )
-                request_ranges.append((refresh_start, end_date))
+                request_ranges.append(
+                    (refresh_start, end_date, "刷新最近7个自然日")
+                )
 
     # 只请求需要更新的区间。
     new_series = []
 
-    for request_start, request_end in request_ranges:
+    # 本轮是否已确认「没有更早的净值」。
+    earliest_probe_done = False
+
+    for request_start, request_end, reason in request_ranges:
         try:
             raw = ak.fund_exchange_nav_hist_em(
                 fund=code,
@@ -819,11 +875,20 @@ def get_etf_nav(code, start, end, cache_dir=None):
                 f"获取基金 {code} 单位净值失败：{exc}"
             ) from exc
 
+        is_left_probe = reason.startswith("缓存起点晚于请求起点")
+
+        # 本次请求若已覆盖到用户指定的起始日，且返回的最早日期晚于它，
+        # 说明起始日之后没有更早净值，同样无需再探测历史前段。
+        covers_requested_start = request_start <= start_date
+
         if raw is None or raw.empty:
+            if is_left_probe:
+                earliest_probe_done = True
             print(
-                f"[资金流] {code} 净值接口返回空数据："
+                f"[资金流] {code} 净值：请求 "
                 f"{request_start:%Y-%m-%d} 至 "
-                f"{request_end:%Y-%m-%d}"
+                f"{request_end:%Y-%m-%d}（{reason}），"
+                f"接口返回空数据"
             )
             continue
 
@@ -852,17 +917,43 @@ def get_etf_nav(code, start, end, cache_dir=None):
             .sort_index()
         )
 
+        # 无效净值（0 或负数）视为缺失，保留日期但记为 NaN。
+        series = series.where(series > 0)
+
+        if is_left_probe and not series.empty:
+            # 返回的最早日期没有早于现有缓存起点，
+            # 说明该基金在缓存起点之前就没有净值数据了。
+            if series.index.min() >= cached_start.strftime("%Y-%m-%d"):
+                earliest_probe_done = True
+
         if not series.empty:
             new_series.append(series)
 
+            # 请求已从用户指定起点开始，且返回的最早日期晚于它，
+            # 说明再往前的区间也不会有数据，直接记为已确认。
+            if (
+                covers_requested_start
+                and pd.Timestamp(series.index.min()) > start_date
+            ):
+                earliest_probe_done = True
+
+        if series.empty:
+            span = "无有效数据"
+        else:
+            span = (
+                f"实际日期 {series.index[0]} 至 {series.index[-1]}"
+            )
+
         print(
-            f"[资金流] {code} NAV更新："
+            f"[资金流] {code} 净值：请求 "
             f"{request_start:%Y-%m-%d} 至 "
-            f"{request_end:%Y-%m-%d}，"
-            f"获取 {len(series)} 条"
+            f"{request_end:%Y-%m-%d}"
+            f"（{reason}），返回 {len(series)} 条，{span}"
         )
 
     # 合并旧缓存和新数据，新数据优先。
+    cached_attrs = dict(cached.attrs)
+
     if new_series:
         cached = pd.concat(
             [cached] + new_series
@@ -873,6 +964,12 @@ def get_etf_nav(code, start, end, cache_dir=None):
 
     if not cached.empty:
         cached.name = "单位净值"
+
+        # 已确认没有更早净值时记下标记，避免每次运行都重复请求。
+        if earliest_probe_done or earliest_confirmed:
+            cached.attrs["nav_earliest_confirmed"] = True
+
+        cached.attrs.update(cached_attrs)
 
         # 统一保存到每只ETF一个文件。
         _write_cache(cache_path, cached)
@@ -935,6 +1032,8 @@ def _update_flow_cache(code, current, cache_dir=None):
     current["NAV"] = pd.to_numeric(
         current["NAV"], errors="coerce"
     )
+    # 净值 0/负数不是有效值，按缺失处理，避免资金流被算成 0。
+    current["NAV"] = current["NAV"].where(current["NAV"] > 0)
     current = current[~current.index.duplicated(keep="last")]
     current = current.sort_index()
 
@@ -961,6 +1060,8 @@ def _update_flow_cache(code, current, cache_dir=None):
         cached["NAV"] = pd.to_numeric(
             cached["NAV"], errors="coerce"
         )
+        # 兼容旧缓存：净值 0/负数同样视为缺失。
+        cached["NAV"] = cached["NAV"].where(cached["NAV"] > 0)
         cached["Flow"] = pd.to_numeric(
             cached["Flow"], errors="coerce"
         )
@@ -976,8 +1077,8 @@ def _update_flow_cache(code, current, cache_dir=None):
         changed_dates = set(merged.index)
 
         print(
-            f"[资金流缓存] {code}：首次计算 "
-            f"{len(merged)} 个交易日"
+            f"[资金流缓存] {code}：本地无可用缓存，"
+            f"按 {len(merged)} 个交易日全量计算"
         )
 
     else:
@@ -1009,6 +1110,13 @@ def _update_flow_cache(code, current, cache_dir=None):
             current.index[changed_mask].tolist()
         )
 
+        # 新增交易日需要先扩展索引：
+        # pandas 不允许用 .loc 在多列赋值时自动追加新行。
+        if not current.index.isin(merged.index).all():
+            merged = merged.reindex(
+                merged.index.union(current.index)
+            )
+
         # 更新份额和净值。
         merged.loc[current.index, ["Share", "NAV"]] = (
             current[["Share", "NAV"]]
@@ -1025,8 +1133,9 @@ def _update_flow_cache(code, current, cache_dir=None):
             )
 
             print(
-                f"[资金流缓存] {code}：计算公式版本变化，"
-                f"重新计算全部 {len(merged)} 个交易日"
+                f"[资金流缓存] {code}：计算公式版本由 v{old_version} "
+                f"变为 v{FLOW_CACHE_VERSION}，"
+                f"重算全部 {len(merged)} 个交易日"
             )
 
         elif changed_dates:
@@ -1073,19 +1182,25 @@ def _update_flow_cache(code, current, cache_dir=None):
                 merged.at[date, "Flow"] = flow
 
             print(
-                f"[资金流缓存] {code}：更新 "
-                f"{len(changed_dates)} 个变化日期，"
-                f"重新计算 {len(affected_dates)} 个日期"
+                f"[资金流缓存] {code}：份额或净值有 "
+                f"{len(changed_dates)} 个日期发生变化，"
+                f"重算 {len(affected_dates)} 个日期的资金流"
             )
 
         else:
             print(
-                f"[资金流缓存] {code}：历史数据全部命中，"
-                f"无需重新计算"
+                f"[资金流缓存] {code}：份额和净值与本地缓存一致，"
+                f"资金流无需重算"
             )
 
     merged.index.name = "Date"
     merged = merged[["Share", "NAV", "Flow"]]
+
+    # 份额或净值缺失的日期，资金流必须是 NaN，
+    # 不能被旧缓存中残留的 0 污染，否则曲线会掉到 0。
+    missing_inputs = merged["Share"].isna() | merged["NAV"].isna()
+    merged.loc[missing_inputs, "Flow"] = float("nan")
+
     merged.attrs["flow_cache_version"] = FLOW_CACHE_VERSION
 
     # 原子写入，避免程序中断造成缓存文件损坏。
@@ -1176,6 +1291,10 @@ def get_flow_board(#是一个总调度函数，它自己不负责具体的资金
 
     start指定时按[start, end]完整区间抓取；不指定时保持旧版days参数行为。
     返回值不包含用于diff的区间前基准交易日。
+
+    返回的 DataFrame 通过 ``board.attrs["flow_integrity"]`` 附带本轮采集的
+    完整性信息（总数、成功数、失败清单及原因），可用 ``get_flow_integrity()``
+    读取。该信息仅作诊断用途，不改变资金流计算口径与列结构。
     """
     if etf_pool is None:#确定ETF池
         etf_pool = ALL_FLOW_ETF_POOL
@@ -1189,6 +1308,7 @@ def get_flow_board(#是一个总调度函数，它自己不负责具体的资金
 
     show_dates = all_dates[1:]
     columns = []#提前批量获取份额数据，创建一个空列表，用于存放每只ETF最终计算出来的资金流Series
+    failures = []#本轮计算失败的 ETF，用于完整性诊断
 
     sh_codes = [c for c in etf_pool.values() if _market_of(c) == "SH"]#分别筛选上交所和深交所ETF
     sz_codes = [c for c in etf_pool.values() if _market_of(c) == "SZ"]#分别筛选上交所和深交所ETF
@@ -1207,7 +1327,7 @@ def get_flow_board(#是一个总调度函数，它自己不负责具体的资金
 
     for idx, (name, code) in enumerate(etf_pool.items(), start=1):#遍历ETF，逐只计算资金流
         market = _market_of(code)
-        print(f"[资金流] ({idx}/{len(etf_pool)}) 计算 {name} {code}")
+        print(f"[资金流] ({idx}/{len(etf_pool)}) {name} {code}")
         try:
             df = calc_etf_flow(
                 code, all_dates, name=name, market=market,
@@ -1215,13 +1335,34 @@ def get_flow_board(#是一个总调度函数，它自己不负责具体的资金
             )
             columns.append(df["Flow"].reindex(show_dates).rename(name))
         except Exception as exc:
-            print(f"[资金流] {name} {code} 计算失败，保留缺失值：{exc}")
+            print(
+                f"[资金流] ({idx}/{len(etf_pool)}) {name} {code} "
+                f"计算失败，该列全部填 NaN：{exc}"
+            )
+            failures.append(
+                {"名称": name, "代码": code, "原因": f"{type(exc).__name__}: {exc}"}
+            )
             columns.append(_empty_series(show_dates, name))
 
     board = pd.concat(columns, axis=1)#把37只ETF合并成一张表
     board.index.name = "日期"
     if include_total:
         board.insert(0, "合计", board.sum(axis=1, min_count=1))
+
+    # 完整性信息只挂在 attrs 上，不新增列，避免影响 CSV 结构与下游计算。
+    board.attrs["flow_integrity"] = {
+        "total": len(etf_pool),
+        "success_count": len(etf_pool) - len(failures),
+        "failed_count": len(failures),
+        "failures": failures,
+        "complete": not failures,
+    }
+    if failures:
+        print(
+            f"[资金流] 本轮采集不完整：成功 {len(etf_pool) - len(failures)}"
+            f"/{len(etf_pool)} 只，失败 {len(failures)} 只；"
+            f"合计列为部分数据，不代表全市场总额。"
+        )
     return board
 
 
@@ -1229,13 +1370,22 @@ def build_flow_category_board(detail_board):#接收已经计算好的ETF明细�
     """
     从37只ETF明细表直接生成8个分类和全部合计。
     不发起任何网络请求，避免分类阶段重复抓取历史数据。
+
+    若 ``detail_board`` 带有 ``flow_integrity``（由 ``get_flow_board`` 写入），
+    会把该信息转换为分类级完整性并写入 ``result.attrs["flow_integrity"]``：
+    某分类内只要有 ETF 失败，该分类即标记为不完整；「全部合计」只要存在
+    任何失败即标记为不完整。
     """
     if detail_board is None or detail_board.empty:
         raise ValueError("detail_board不能为空")
 
     category_columns = {}
+    category_failures = {}
     for category, pool in FLOW_ETF_POOLS.items():
         names = [name for name in pool if name in detail_board.columns]
+        category_failures[category] = [
+            name for name in pool if name not in detail_board.columns
+        ]
         if not names:
             category_columns[category] = _empty_series(detail_board.index, category)
         else:
@@ -1246,7 +1396,219 @@ def build_flow_category_board(detail_board):#接收已经计算好的ETF明细�
     result = pd.concat(category_columns.values(), axis=1)
     result["全部合计"] = result.sum(axis=1, min_count=1)
     result.index.name = "日期"
+
+    detail_integrity = get_flow_integrity(detail_board)
+    if detail_integrity:
+        failed_names = {
+            item["名称"] for item in detail_integrity.get("failures", [])
+        }
+        category_status = {
+            category: {
+                "total": len(FLOW_ETF_POOLS[category]),
+                "failed": [
+                    name
+                    for name in FLOW_ETF_POOLS[category]
+                    if name in failed_names or name in category_failures[category]
+                ],
+            }
+            for category in FLOW_ETF_POOLS
+        }
+        result.attrs["flow_integrity"] = {
+            "total": detail_integrity.get("total"),
+            "success_count": detail_integrity.get("success_count"),
+            "failed_count": detail_integrity.get("failed_count"),
+            "failures": list(detail_integrity.get("failures", [])),
+            "complete": detail_integrity.get("complete"),
+            "categories": category_status,
+            "incomplete_categories": [
+                category
+                for category, status in category_status.items()
+                if status["failed"]
+            ],
+        }
     return result
+
+
+def get_flow_integrity(board):
+    """返回资金流表的完整性信息；没有该信息时返回 None。
+
+    返回字典字段：
+        total / success_count / failed_count / failures / complete，
+    由 ``build_flow_category_board`` 生成的分类表还会额外包含
+    ``categories`` 与 ``incomplete_categories``。
+    """
+    if board is None:
+        return None
+    return getattr(board, "attrs", {}).get("flow_integrity")
+
+
+# 反转确认幅度：累计资金流从上一个极值反向变动超过区间振幅的这个比例，
+# 才认定为一个新的波段极值。低于该比例的回落/反弹视为噪声。
+# 25% 来自实测：0.23~0.30 是稳定平台，取中值可避免个别板块的边界抖动。
+FLOW_REVERSAL_RATIO = 0.25
+
+
+def _flow_leg_start(cumulative, threshold):
+    """
+    用 ZigZag 反转确认定位当前波段起点，并返回该波段的极值位置。
+
+    规则：
+        1. 从序列起点出发，累计值反向变动超过 threshold 才确认反转；
+        2. 最后一个已确认反转点即当前波段起点（pivot）；
+        3. 当前方向为上行 → 取 pivot 之后的最低点作为区间起点；
+           当前方向为下行 → 取 pivot 之后的最高点作为区间起点；
+        4. 全程未确认反转时，退化为「最新高于起点取最低点，否则取最高点」。
+    """
+    if hasattr(cumulative, "to_numpy"):
+        cumulative = cumulative.to_numpy()
+    else:
+        cumulative = pd.Series(cumulative).to_numpy()
+
+    size = len(cumulative)
+    if size < 2:
+        return 0
+
+    pivot = 0
+    direction = 0  # 1 上行 / -1 下行 / 0 未定
+    extreme_position = 0
+    extreme_value = cumulative[0]
+
+    for position in range(1, size):
+        value = cumulative[position]
+        if direction == 0:
+            if value > extreme_value + threshold:
+                direction, extreme_position, extreme_value = 1, position, value
+            elif value < extreme_value - threshold:
+                direction, extreme_position, extreme_value = -1, position, value
+        elif direction == 1:
+            if value > extreme_value:
+                extreme_position, extreme_value = position, value
+            elif value <= extreme_value - threshold:
+                pivot, direction = extreme_position, -1
+                extreme_position, extreme_value = position, value
+        else:
+            if value < extreme_value:
+                extreme_position, extreme_value = position, value
+            elif value >= extreme_value + threshold:
+                pivot, direction = extreme_position, 1
+                extreme_position, extreme_value = position, value
+
+    if direction == 0:
+        lowest = cumulative.min()
+        highest = cumulative.max()
+        if cumulative[-1] > lowest:
+            return int(cumulative.argmin())
+        return int(cumulative.argmax())
+
+    segment = cumulative[pivot:]
+    offset = int(segment.argmin() if direction == 1 else segment.argmax())
+    return pivot + offset
+
+
+def recent_flow_window(series):
+    """Return daily flows from the start of the current cumulative-flow leg.
+
+    起点为当前波段的极值：处于回升（当前方向向上）时取波段最低点，
+    处于回撤（当前方向向下）时取波段最高点。波段由累计资金流反向变动
+    超过 ``FLOW_REVERSAL_RATIO`` 确认，避免把一日的微小回落当成新回撤。
+    """
+    if series is None:
+        return pd.Series(dtype=float)
+
+    flow = pd.to_numeric(series, errors="coerce").dropna().sort_index()
+    if len(flow) < 2:
+        return flow
+
+    cumulative = flow.cumsum().to_numpy()
+    amplitude = float(cumulative.max() - cumulative.min())
+    threshold = amplitude * FLOW_REVERSAL_RATIO if amplitude > 0 else 0.0
+
+    return flow.iloc[_flow_leg_start(cumulative, threshold):]
+
+
+INTERVAL_SUMMARY_COLUMNS = [
+    "名称",
+    "区间起点",
+    "区间交易日数",
+    "区间累计资金流（亿元）",
+    "最新日资金流（亿元）",
+    "当前状态",
+]
+
+
+def summarize_recent_flow(board):
+    """汇总每一列当前区间的累计资金流。
+
+    区间口径与 recent_flow_window 一致：从累计资金流曲线最近的高点
+    （回撤）或低点（回升）起，到序列最新交易日止。
+    区间累计为负表示净流出，为正表示净流入。
+    """
+
+    if board is None or board.empty:
+        return pd.DataFrame(columns=INTERVAL_SUMMARY_COLUMNS)
+
+    rows = []
+    for name in board.columns:
+        window = recent_flow_window(board[name])
+        if window.empty:
+            continue
+
+        total = float(window.sum())
+        if total > 0:
+            state = "回升（净流入）"
+        elif total < 0:
+            state = "回撤（净流出）"
+        else:
+            state = "持平"
+
+        rows.append(
+            {
+                "名称": name,
+                "区间起点": window.index[0],
+                "区间交易日数": int(len(window)),
+                "区间累计资金流（亿元）": total,
+                "最新日资金流（亿元）": float(window.iloc[-1]),
+                "当前状态": state,
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(columns=INTERVAL_SUMMARY_COLUMNS)
+
+    return pd.DataFrame(rows, columns=INTERVAL_SUMMARY_COLUMNS)
+
+
+def sort_interval_summary(summary, pinned=()):
+    """按区间累计资金流从大到小排序。
+
+    pinned 中的名称按给定顺序置顶，其余行按区间累计资金流降序。
+    """
+
+    if summary is None or summary.empty:
+        return pd.DataFrame(columns=INTERVAL_SUMMARY_COLUMNS)
+
+    pinned_order = [
+        name for name in pinned if name in set(summary["名称"])
+    ]
+    rest = summary.loc[~summary["名称"].isin(pinned_order)].sort_values(
+        "区间累计资金流（亿元）",
+        ascending=False,
+        kind="stable",
+    )
+
+    if not pinned_order:
+        return rest.reset_index(drop=True)[INTERVAL_SUMMARY_COLUMNS]
+
+    pinned_rows = (
+        summary.loc[summary["名称"].isin(pinned_order)]
+        .set_index("名称")
+        .loc[pinned_order]
+        .reset_index()
+    )
+    return pd.concat(
+        [pinned_rows, rest],
+        ignore_index=True,
+    )[INTERVAL_SUMMARY_COLUMNS]
 
 
 def get_flow_category_board(#对外提供一个更方便的调用入口

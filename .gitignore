@@ -27,8 +27,7 @@ Thumbs.db
 output/
 results/
 data/
-*.csv
-*.json
+archive/
 
 # Jupyter
 .ipynb_checkpoints/

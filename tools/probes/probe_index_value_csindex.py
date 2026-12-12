@@ -2,6 +2,10 @@
 import akshare as ak
 import pandas as pd
 from datetime import datetime
+from pathlib import Path
+
+OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output" / "debug"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 INDEX_POOL = {
     "沪深300": "000300",
@@ -73,9 +77,9 @@ result_df = pd.DataFrame(results)
 print(result_df.to_string(index=False))
 
 result_df.to_csv(
-    "index_hist_test_results.csv",
+    OUTPUT_DIR / "index_hist_test_results.csv",
     index=False,
     encoding="utf-8-sig"
 )
 
-print("\n结果已保存: index_hist_test_results.csv")
+print("\n结果已保存:", OUTPUT_DIR / "index_hist_test_results.csv")
