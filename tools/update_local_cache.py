@@ -100,7 +100,7 @@ def update_flow():
         etf_pool=ALL_FLOW_ETF_POOL,
         start=DEFAULT_START,
         include_total=True,
-        sh_max_workers=1,
+        # 并发沿用 fundflow.SSE_MAX_WORKERS（默认 3），此处不再压到串行。
         sh_request_interval=1.0,
         sh_max_retries=3,
     )

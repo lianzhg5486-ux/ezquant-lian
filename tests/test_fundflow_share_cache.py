@@ -280,3 +280,131 @@ def test_legacy_file_detection():
     assert ff._is_legacy_share_file(Path("2026-12.pkl"), "SZ")
     assert not ff._is_legacy_share_file(Path("510300.pkl"), "SH")
     assert not ff._is_legacy_share_file(Path("159915.pkl"), "SZ")
+
+
+# ============================================================
+# 旧缓存按日期差集合并（_prepare_share_cache）
+# ============================================================
+
+def _legacy_per_etf(cache_dir, code, mapping, exchange="SH"):
+    folder = "sse_daily" if exchange == "SH" else "szse_monthly"
+    root = cache_dir / folder
+    root.mkdir(parents=True, exist_ok=True)
+    frame = pd.DataFrame(
+        {"Share": pd.Series(mapping, dtype=float)},
+        index=pd.Index(list(mapping), name="Date"),
+    )
+    frame.to_pickle(root / f"{code}.pkl")
+    return root / f"{code}.pkl"
+
+
+def test_prepare_migrates_all_when_new_missing(tmp_path):
+    legacy = _legacy_per_etf(
+        tmp_path, "510300",
+        {"2026-12-03": 1.0, "2026-12-04": 2.0, "2026-12-07": 3.0},
+    )
+
+    report = ff._prepare_share_cache(codes=["510300"], cache_dir=tmp_path)
+
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
+    assert list(frame.index) == ["2026-12-03", "2026-12-04", "2026-12-07"]
+    assert report["filled"] == 3
+    assert legacy.exists()
+
+
+def test_prepare_fills_only_missing_dates(tmp_path):
+    ff._write_share_cache(
+        "510300", "SH",
+        pd.Series({"2026-12-03": 5.0, "2026-12-04": 6.0}),
+        cache_dir=tmp_path,
+    )
+    _legacy_per_etf(
+        tmp_path, "510300",
+        {
+            "2026-12-01": 1.0, "2026-12-02": 2.0,
+            "2026-12-03": 5.0, "2026-12-04": 6.0,
+        },
+    )
+
+    report = ff._prepare_share_cache(codes=["510300"], cache_dir=tmp_path)
+
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
+    assert list(frame.index) == [
+        "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04",
+    ]
+    assert not frame.index.duplicated().any()
+    assert report["filled"] == 2
+    assert report["conflicts"] == 0
+
+
+def test_prepare_is_idempotent(tmp_path):
+    ff._write_share_cache(
+        "510300", "SH", pd.Series({"2026-12-04": 6.0}), cache_dir=tmp_path
+    )
+    _legacy_per_etf(
+        tmp_path, "510300",
+        {"2026-12-03": 1.0, "2026-12-04": 6.0},
+    )
+
+    first = ff._prepare_share_cache(codes=["510300"], cache_dir=tmp_path)
+    second = ff._prepare_share_cache(codes=["510300"], cache_dir=tmp_path)
+
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
+    assert list(frame.index) == ["2026-12-03", "2026-12-04"]
+    assert not frame.index.duplicated().any()
+    assert first["filled"] == 1
+    assert second["filled"] == 0
+    assert second["conflicts"] == 0
+
+
+def test_prepare_keeps_new_value_on_conflict(tmp_path):
+    ff._write_share_cache(
+        "510300", "SH",
+        pd.Series({"2026-12-03": 5.0}),
+        cache_dir=tmp_path,
+    )
+    _legacy_per_etf(
+        tmp_path, "510300",
+        {"2026-12-03": 9.0, "2026-12-04": 6.0},
+    )
+
+    report = ff._prepare_share_cache(codes=["510300"], cache_dir=tmp_path)
+
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
+    # 冲突日期保留新缓存值，不静默覆盖
+    assert frame.loc["2026-12-03", "Share"] == 5.0
+    assert frame.loc["2026-12-04", "Share"] == 6.0
+    assert report["conflicts"] == 1
+    assert report["filled"] == 1
+
+
+def test_prepare_failure_keeps_original_file(tmp_path, monkeypatch):
+    ff._write_share_cache(
+        "510300", "SH",
+        pd.Series({"2026-12-04": 6.0}),
+        cache_dir=tmp_path,
+    )
+    _legacy_per_etf(
+        tmp_path, "510300",
+        {"2026-12-01": 1.0, "2026-12-04": 6.0},
+    )
+    before = (tmp_path / "sse_etf" / "510300.pkl").read_bytes()
+
+    def boom(*args, **kwargs):
+        raise OSError("模拟写入失败")
+
+    monkeypatch.setattr(ff, "_write_share_cache", boom)
+
+    ff._prepare_share_cache(codes=["510300"], cache_dir=tmp_path)
+
+    assert (tmp_path / "sse_etf" / "510300.pkl").read_bytes() == before
+
+
+def test_prepare_reads_legacy_date_named_files(tmp_path):
+    _legacy_sse(tmp_path, "2026-12-09", [["510300", "300ETF", 7.0]])
+
+    report = ff._prepare_share_cache(codes=["510300"], cache_dir=tmp_path)
+
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
+    assert frame.loc["2026-12-09", "Share"] == 7.0
+    assert report["filled"] == 1

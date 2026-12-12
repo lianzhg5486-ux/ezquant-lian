@@ -260,14 +260,92 @@ ETF 名单统一维护在 `ezquant/fundflow.py` 中。
 
 ### 资金流缓存
 
-资金流缓存统一保存在 `output/fundflow_cache/`，分为四类：
+资金流缓存统一保存在 `output/fundflow_cache/`：
 
 | 目录 | 内容 | 缓存方式 |
 |---|---|---|
 | `nav/` | ETF 单位净值 | 按 ETF 代码增量缓存，兼容历史区间缓存 |
-| `sse_daily/` | 上交所份额 | 按交易日缓存（`YYYY-MM-DD.pkl`） |
-| `szse_monthly/` | 深交所份额 | 按自然月缓存（`YYYY-MM.pkl`） |
+| `sse_etf/` | 上交所份额（**当前写入目录**） | 按 ETF 代码缓存（`{code}.pkl`），每交易日一条 `Share` |
+| `szse_etf/` | 深交所份额（**当前写入目录**） | 按 ETF 代码缓存（`{code}.pkl`），保留接口日频数据点 |
+| `sse_daily/` | 上交所份额（**旧目录，只读**） | 迁移来源，读取后复制/合并到 `sse_etf/`，永不删除 |
+| `szse_monthly/` | 深交所份额（**旧目录，只读**） | 迁移来源，读取后复制/合并到 `szse_etf/`，永不删除 |
 | `etf_daily/` | 单只 ETF 的 Share / NAV / Flow 计算结果 | 按 ETF 代码增量缓存，公式版本变化时整体重算 |
+| `sse_update_status.json` | 上交所本轮更新状态 | status / 完成·失败·待补日期 / 请求·快照·提取·写入统计 / 确认无数据边界 |
+
+份额缓存文件结构（新旧 ETF 完全一致）：
+
+```text
+DataFrame(index=Date["YYYY-MM-DD"], columns=["Share"])
+attrs: share_cache_version / exchange / code / origin
+```
+
+**新旧缓存兼容（按日期差集合并）**：`sse_daily/`、`szse_monthly/` 中的文件永不删除、移动或重命名。更新前 [ezquant/fundflow.py](./ezquant/fundflow.py) 的 `_prepare_share_cache()` 会逐只 ETF 比较旧缓存与新缓存：
+
+1. 只把**新缓存缺失（或为 NaN）的日期**补入新缓存（`_merge_share_cache_dates()`）。
+2. 同一天两边都有有效值且不同时，**保留新缓存值**，并打印冲突日志（代码/日期/新旧值），不静默覆盖。
+3. 旧文件只读，合并失败时新缓存保持原样；写入使用临时文件 + `os.replace` 原子替换。
+
+**缓存完整性按 ETF 逐只判断**（`_sse_date_covered()` / `covers_dates(codes=...)`）：
+
+- 一个交易日只有**本次请求的全部目标 ETF** 都有该日数据，才算「已覆盖」。
+- 覆盖判断按以下顺序，逐只 ETF 分类：
+  1. 该日已有有效数据 → 已覆盖。
+  2. 上市日期已核实（`SSE_ETF_LISTING_DATES`）且该日早于上市日 → 上市前，无需数据。
+  3. 状态文件中有「确认无数据」证据，且该日落在该证据的请求窗口
+     `[from, before)` 内 → 无需数据。证据只在**一次完整且全部成功**的采集后写入，
+     语义是「在这个请求窗口内，接口确实没有返回该 ETF」，窗口之外的日期不做结论。
+  4. 其余情况（**包括上市日期未知**）→ 判定缺失，必须请求。
+- 不再用「缓存第一条记录」推断上市日：缺少上市日期与「确认无数据」证据时一律按缺失处理，避免把接口早期缺数据永久当成「未上市」而跳过。
+- 因此「老 ETF 有完整历史 + 新增 ETF 无历史」时，不会因为老 ETF 的日期齐全而把整日/整月误判为完整。
+
+**ETF 上市日期识别规则**：`SSE_ETF_LISTING_DATES`（`fundflow.py` 顶部）只登记**已核实**的上市日期，格式 `YYYY-MM-DD`；它只用于决定「哪些日期不需要份额」，不写入份额缓存、不参与资金流计算、也不会把上市前日期填成 0。未核实的代码留空，按上面的保守规则处理并在日志中列为「待核实」。
+
+**增量更新规则**：
+
+- 上交所：接口一次返回当天全市场 ETF 份额快照，因此按**交易日**请求，只请求未覆盖的日期；请求次数只取决于缺失日期数，与 ETF 数量无关。
+- 深交所：接口按**自然月**返回区间数据，历史月份缓存完整时直接复用；不完整时只重取该月。当前月每次运行都尝试刷新。
+- 份额、NAV、资金流缓存均先写临时文件再 `os.replace` 原子替换，重复运行不产生重复行。
+
+**并发与重试参数**统一在 [ezquant/fundflow.py](./ezquant/fundflow.py) 顶部集中配置：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `SSE_MAX_WORKERS` | `3` | 上交所并发线程数（`get_flow_board(sh_max_workers=...)` 传 `None` 时即用此值） |
+| `SSE_CONNECT_TIMEOUT` / `SSE_READ_TIMEOUT` | `5` / `15` 秒 | 连接/读取超时；采集期间通过 AkShare 全局超时配置真正作用于 HTTP 请求，当前 AkShare 版本不支持时日志会明确提示「仅用于日志」 |
+| `SSE_MAX_RETRIES` | `2` | 首次失败后的重试次数（按错误类型区分，4xx 不重试） |
+| `SSE_RETRY_BASE_DELAY` | `1.0` 秒 | 重试等待基础值，按 1x/2x 递增 |
+| `SSE_RATE_LIMIT_DELAY` | `10.0` 秒 | 触发限流（429）后的额外等待 |
+| `SSE_BREAKER_THRESHOLD` | `10` | 连续失败达到该次数后熔断本轮，剩余日期下次续跑 |
+| `SSE_STATUS_INTERVAL` | `30` 秒 | 状态文件最长写入间隔（每批日期结束也会写一次） |
+| `SSE_KEEP_ZERO_SHARE` | `False` | 份额为 0 是否写入缓存（默认不写，见下方异常份额规则） |
+
+请求间隔由调用方 `sh_request_interval` 控制（`tools/update_local_cache.py` 为 1.0 秒）。
+
+**统计口径**：`fetch_share_snapshots_sh()` 的状态文件与日志分开统计，避免把「请求成功」当成「ETF 数据齐全」：
+
+| 字段 | 含义 |
+|---|---|
+| `request_success` / `request_failed` | 接口请求成功 / 失败的交易日数量 |
+| `snapshot_success` | 返回有效快照（非空且字段齐全）的交易日数量 |
+| `extracted_codes` | 成功提取到份额的 ETF 代码（按代码去重） |
+| `saved_codes` | 成功写入缓存的 ETF 代码（按代码去重） |
+| `rows_written` | 实际写入的缓存记录数（按「代码 × 日期」计） |
+| `empty_target_dates` | 有效快照中没有任何目标 ETF 数据的日期数量 |
+| `success` / `failed` / `pending` | 兼容字段：落盘成功的日期 / 失败日期及原因 / 待补日期 |
+
+`success` 表示「该日请求成功且落盘未抛异常」，**不代表**当天所有目标 ETF 都已有数据；判断数据完整性应看 `extracted_codes` / `saved_codes` / `rows_written` 或直接检查缓存文件。
+
+**每个交易日立即落盘**：上交所每个交易日请求成功后，立即把该日份额原子写入对应的 `sse_etf/{code}.pkl`（内存镜像 + 单次原子写，避免逐日「读-合并-写」的开销）。落盘失败的日期不计为成功，并在 `sse_update_status.json` 中记为失败（原因 `persist`）。
+
+**异常份额处理**：
+
+- `NaN`、`--` 等无法转换的值、负份额 → 视为无效，不写入缓存，日志记录代码/日期/原始值。
+- 份额为 0：现有数据与数据源定义均无法确认真实语义，因此默认**不写入缓存**，只记录在 `zero_share_events` 日志字段中（标记为待核实）；核实后可把 `SSE_KEEP_ZERO_SHARE` 改为 `True` 保留真实 0。
+- 异常数据不会覆盖缓存中已有的有效值，也不改变资金流公式。
+
+**中断后断点续跑**：状态文件在每批日期结束、距上次写入超过 `SSE_STATUS_INTERVAL`、整轮结束、以及中断/异常退出时都会写入（临时文件 + `fsync` + `os.replace` 原子替换，失败保留上一份）。`sse_update_status.json` 记录 `status`（running / finished / partial / interrupted / error）、`completed_dates`、`failed_dates`、`pending_dates` 及各统计字段，只作进度与诊断参考；真正的覆盖判断始终以缓存文件内容为准，已落盘日期下次自动跳过，失败日期会自动重试。深交所份额也在每个月请求成功后立即落盘。
+
+**新增 ETF 自动进入原有机制**：只要把 ETF 代码加入 `FLOW_ETF_POOLS` 中的分类，就会走与老 ETF 完全相同的份额缓存、NAV 缓存与资金流链路，无需额外配置或特殊目录。
 
 缓存设计原则：
 
@@ -502,9 +580,12 @@ output/
 │
 ├── fundflow_cache/
 │   ├── nav/                       # ETF 单位净值缓存（按代码）
-│   ├── sse_daily/                 # 上交所每日份额缓存（YYYY-MM-DD.pkl）
-│   ├── szse_monthly/              # 深交所每月份额缓存（YYYY-MM.pkl）
-│   └── etf_daily/                 # 单只 ETF 的 Share / NAV / Flow 计算结果
+│   ├── sse_etf/                   # 上交所份额缓存（按代码，当前写入目录）
+│   ├── szse_etf/                  # 深交所份额缓存（按代码，当前写入目录）
+│   ├── sse_daily/                 # 上交所旧份额缓存（只读迁移来源）
+│   ├── szse_monthly/              # 深交所旧份额缓存（只读迁移来源）
+│   ├── etf_daily/                 # 单只 ETF 的 Share / NAV / Flow 计算结果
+│   └── sse_update_status.json     # 上交所本轮更新状态（续跑诊断）
 │
 ├── index_valuation_cache/
 │   └── history/                   # 宽基指数 PE/PB 历史缓存（按指数×指标）
