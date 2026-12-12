@@ -39,7 +39,7 @@ def test_migrate_sse_creates_per_etf_file(tmp_path):
 
     report = ff.migrate_share_cache(cache_dir=tmp_path, codes=["510300"])
 
-    path = tmp_path / "sse_daily" / "510300.pkl"
+    path = tmp_path / "sse_etf" / "510300.pkl"
     assert path.exists()
 
     frame = pd.read_pickle(path)
@@ -70,7 +70,7 @@ def test_migrate_is_idempotent(tmp_path):
     ff.migrate_share_cache(cache_dir=tmp_path, codes=["510300"])
     ff.migrate_share_cache(cache_dir=tmp_path, codes=["510300"])
 
-    frame = pd.read_pickle(tmp_path / "sse_daily" / "510300.pkl")
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
     assert len(frame) == 1
     assert not frame.index.duplicated().any()
 
@@ -83,7 +83,7 @@ def test_migrate_dry_run_writes_nothing(tmp_path):
     )
 
     assert report["SH"]["etfs_written"] == 1
-    assert not (tmp_path / "sse_daily" / "510300.pkl").exists()
+    assert not (tmp_path / "sse_etf" / "510300.pkl").exists()
 
 
 def test_migrate_ignores_new_per_etf_files(tmp_path):
@@ -96,7 +96,7 @@ def test_migrate_ignores_new_per_etf_files(tmp_path):
     report = ff.migrate_share_cache(cache_dir=tmp_path, codes=["510300"])
 
     assert report["SH"]["legacy_files"] == 1
-    frame = pd.read_pickle(tmp_path / "sse_daily" / "510300.pkl")
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
     assert list(frame.index) == ["2026-12-03", "2026-12-04"]
     assert frame.loc["2026-12-03", "Share"] == 5.0
 
@@ -113,9 +113,9 @@ def test_migrate_szse_keeps_daily_points(tmp_path):
 
     ff.migrate_share_cache(cache_dir=tmp_path, codes=["159915"])
 
-    frame = pd.read_pickle(tmp_path / "szse_monthly" / "159915.pkl")
+    frame = pd.read_pickle(tmp_path / "szse_etf" / "159915.pkl")
     assert len(frame) == 2
-    assert frame.attrs["origin"] == "szse_monthly"
+    assert frame.attrs["origin"] == "szse_etf"
     assert frame.attrs["exchange"] == "SZ"
 
 
@@ -129,7 +129,7 @@ def test_migrate_szse_across_months(tmp_path):
 
     ff.migrate_share_cache(cache_dir=tmp_path, codes=["159915"])
 
-    frame = pd.read_pickle(tmp_path / "szse_monthly" / "159915.pkl")
+    frame = pd.read_pickle(tmp_path / "szse_etf" / "159915.pkl")
     assert list(frame.index) == ["2026-11-28", "2026-12-01"]
 
 
@@ -149,7 +149,7 @@ def test_write_share_cache_merges_without_duplicates(tmp_path):
         cache_dir=tmp_path,
     )
 
-    frame = pd.read_pickle(tmp_path / "sse_daily" / "510300.pkl")
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
     assert list(frame.index) == ["2026-12-03", "2026-12-04", "2026-12-07"]
     assert frame.loc["2026-12-04", "Share"] == 9.9
 
@@ -161,7 +161,7 @@ def test_write_share_cache_keeps_nan_not_zero(tmp_path):
         cache_dir=tmp_path,
     )
 
-    frame = pd.read_pickle(tmp_path / "sse_daily" / "510300.pkl")
+    frame = pd.read_pickle(tmp_path / "sse_etf" / "510300.pkl")
     assert pd.isna(frame.loc["2026-12-04", "Share"])
 
 
@@ -197,7 +197,7 @@ def test_one_etf_write_failure_does_not_affect_others(tmp_path, monkeypatch):
         snapshots, ["510300", "510500"], cache_dir=tmp_path
     )
 
-    assert (tmp_path / "sse_daily" / "510300.pkl").exists()
+    assert (tmp_path / "sse_etf" / "510300.pkl").exists()
 
 
 # ============================================================
@@ -265,11 +265,11 @@ def test_get_share_history_szse(tmp_path, monkeypatch):
 def test_share_cache_path_layout(tmp_path):
     assert (
         ff._share_cache_path("510300", "SH", tmp_path)
-        == tmp_path / "sse_daily" / "510300.pkl"
+        == tmp_path / "sse_etf" / "510300.pkl"
     )
     assert (
         ff._share_cache_path("159915", "SZ", tmp_path)
-        == tmp_path / "szse_monthly" / "159915.pkl"
+        == tmp_path / "szse_etf" / "159915.pkl"
     )
 
 

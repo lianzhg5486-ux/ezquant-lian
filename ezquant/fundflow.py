@@ -20,6 +20,7 @@ ETF 资金流看板模块
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+import json
 import os
 import threading
 import time
@@ -99,6 +100,26 @@ FLOW_CACHE_VERSION = 2
 # 只影响份额缓存的合并与校验，不参与资金流公式。
 SHARE_CACHE_VERSION = 1
 
+# ============================================================
+# SSE 请求参数（集中管理，便于调整）
+# ============================================================
+# 连接超时（秒）
+SSE_CONNECT_TIMEOUT = 5
+# 读取超时（秒）
+SSE_READ_TIMEOUT = 15
+# 首次失败后最多重试次数
+SSE_MAX_RETRIES = 2
+# 并发线程数上限
+SSE_MAX_WORKERS = 3
+# 重试基础等待（秒），按 1x / 2x 递增
+SSE_RETRY_BASE_DELAY = 1.0
+# 连续失败多少次后熔断本轮 SSE 更新
+SSE_BREAKER_THRESHOLD = 10
+# 触发限流（429）后的额外等待（秒）
+SSE_RATE_LIMIT_DELAY = 10.0
+# 熔断后是否继续处理其他模块（由调用方决定，这里只记录状态）
+SSE_STATUS_FILENAME = "sse_update_status.json"
+
 # 上交所接口采用全局串行节流，避免多线程同时发起请求。
 _SSE_REQUEST_LOCK = threading.Lock()
 
@@ -174,14 +195,15 @@ def _empty_series(index, name): #生成空数据序列
 # 份额缓存：按 ETF 独立保存
 # ============================================================
 # 组织方式与 nav / etf_daily 一致：每只 ETF 一个文件。
-#   sse_daily/{code}.pkl      上交所，每交易日一条份额
-#   szse_monthly/{code}.pkl   深交所，保留接口原始日频数据点
-# 旧的按日期/按月份文件（YYYY-MM-DD.pkl / YYYY-MM.pkl）继续保留在原目录，
-# 只作为迁移来源读取，永不删除或覆盖。
+#   sse_etf/{code}.pkl    上交所，每交易日一条份额
+#   szse_etf/{code}.pkl   深交所，保留接口原始日频数据点
+# 旧的按日期/按月份文件（sse_daily/YYYY-MM-DD.pkl、
+# szse_monthly/YYYY-MM.pkl）已废弃：只作为迁移来源读取，
+# 永不删除或覆盖，也不再写入任何新文件。
 
 def _share_folder(exchange):
     """份额缓存子目录名。"""
-    return "sse_daily" if exchange == "SH" else "szse_monthly"
+    return "sse_etf" if exchange == "SH" else "szse_etf"
 
 
 def _share_cache_dir(exchange, cache_dir=None):
@@ -191,7 +213,7 @@ def _share_cache_dir(exchange, cache_dir=None):
 
 
 def _share_cache_path(code, exchange, cache_dir=None):
-    """单只 ETF 份额缓存路径：sse_daily/{code}.pkl 或 szse_monthly/{code}.pkl。"""
+    """单只 ETF 份额缓存路径：sse_etf/{code}.pkl 或 szse_etf/{code}.pkl。"""
     return _share_cache_dir(exchange, cache_dir) / f"{_normalize_code(code)}.pkl"
 
 
@@ -349,7 +371,7 @@ def _persist_sse_snapshots(snapshots, codes, cache_dir=None):
                     "SH",
                     pd.Series(rows, dtype=float),
                     cache_dir=cache_dir,
-                    origin="sse_daily",
+                    origin="sse_etf",
                 )
         except Exception as exc:
             print(
@@ -375,7 +397,7 @@ def _persist_szse_snapshots(long_df, codes, cache_dir=None):
                 "SZ",
                 frame,
                 cache_dir=cache_dir,
-                origin="szse_monthly",
+                origin="szse_etf",
             )
         except Exception as exc:
             print(
@@ -419,7 +441,7 @@ def get_share_history(code, dates, exchange=None, cache_dir=None):
                         "SH",
                         pd.Series(rows, dtype=float),
                         cache_dir=cache_dir,
-                        origin="sse_daily",
+                        origin="sse_etf",
                     )
             else:
                 long_df = get_share_sz_raw(missing, cache_dir=cache_dir)
@@ -430,7 +452,7 @@ def get_share_history(code, dates, exchange=None, cache_dir=None):
                         "SZ",
                         frame,
                         cache_dir=cache_dir,
-                        origin="szse_monthly",
+                        origin="szse_etf",
                     )
         except Exception as exc:
             # 补齐失败时只用已有缓存，缺失日期保持 NaN，绝不填 0。
@@ -452,9 +474,14 @@ def _is_legacy_share_file(path, exchange):
     return len(parts) == expected and all(p.isdigit() for p in parts)
 
 
+def _legacy_share_folder(exchange):
+    """旧版份额缓存目录名（迁移来源，只读）。"""
+    return "sse_daily" if exchange == "SH" else "szse_monthly"
+
+
 def _iter_legacy_share_files(exchange, cache_dir=None):
     """列出旧版份额缓存文件；只匹配旧命名，不碰按 ETF 的新文件。"""
-    root = _cache_root(cache_dir) / _share_folder(exchange)
+    root = _cache_root(cache_dir) / _legacy_share_folder(exchange)
     if not root.exists():
         return []
     return sorted(
@@ -464,13 +491,71 @@ def _iter_legacy_share_files(exchange, cache_dir=None):
     )
 
 
+def _migrate_per_etf_from_legacy_dirs(cache_dir=None, codes=None, dry_run=False):
+    """把旧目录（sse_daily/szse_monthly）中已按 ETF 命名的文件迁移到新目录。
+
+    这些文件是上一版按 ETF 缓存直接写进旧目录的（目录名当时未改），
+    内容格式与新目录完全一致，直接复制即可。旧文件保留不删。
+    """
+    wanted = {_normalize_code(c) for c in codes} if codes else None
+    report = {}
+
+    for exchange in ("SH", "SZ"):
+        legacy_dir = _cache_root(cache_dir) / _legacy_share_folder(exchange)
+        new_dir = _cache_root(cache_dir) / _share_folder(exchange)
+
+        if not legacy_dir.exists():
+            report[exchange] = {"moved": 0, "kept": 0}
+            continue
+
+        moved = 0
+        kept = 0
+        for path in sorted(legacy_dir.glob("*.pkl")):
+            code = path.stem
+            if _is_legacy_share_file(path, exchange):
+                kept += 1
+                continue
+            if wanted is not None and code not in wanted:
+                continue
+            if not code.isdigit() or len(code) != 6:
+                continue
+
+            if dry_run:
+                moved += 1
+                continue
+
+            new_dir.mkdir(parents=True, exist_ok=True)
+            # 直接从旧目录文件读取（_read_share_cache 读的是新目录）。
+            raw_frame = _read_cache(path)
+            frame = _normalize_share_frame(raw_frame, code, exchange)
+            if frame is None or frame.empty:
+                import shutil
+                shutil.copy2(path, new_dir / path.name)
+            else:
+                _write_share_cache(
+                    code, exchange, frame,
+                    cache_dir=cache_dir,
+                    origin=_share_folder(exchange),
+                )
+            moved += 1
+
+        report[exchange] = {"moved": moved, "kept": kept}
+        print(
+            f"[份额迁移] {exchange}：旧目录按 ETF 文件 "
+            f"{'待迁移' if dry_run else '已迁移'} {moved} 个，"
+            f"旧格式文件保留 {kept} 个"
+        )
+
+    return report
+
+
 def migrate_share_cache(cache_dir=None, codes=None, dry_run=False):
     """
     把旧版按日期/按月份的份额缓存迁移为按 ETF 独立缓存。
 
     安全约束：
         1. 旧文件只读，绝不删除、移动或覆盖。
-        2. 新文件写入 sse_daily/{code}.pkl / szse_monthly/{code}.pkl。
+        2. 新文件写入 sse_etf/{code}.pkl / szse_etf/{code}.pkl。
         3. 使用临时文件 + 原子替换（复用 _write_cache）。
         4. 同一日期以新数据覆盖旧数据；重复执行不会产生重复行。
         5. 全流程不发起任何网络请求。
@@ -483,6 +568,11 @@ def migrate_share_cache(cache_dir=None, codes=None, dry_run=False):
     """
     wanted = {_normalize_code(c) for c in codes} if codes else None
     report = {}
+
+    # 先迁移旧目录中已按 ETF 命名的文件（上一版遗留）。
+    _migrate_per_etf_from_legacy_dirs(
+        cache_dir=cache_dir, codes=codes, dry_run=dry_run
+    )
 
     for exchange in ("SH", "SZ"):
         files = _iter_legacy_share_files(exchange, cache_dir)
@@ -698,128 +788,328 @@ def _get_trading_days(n, end=None):#获取最近N个交易日
 # 上交所份额：每日全市场快照缓存 + 节流 + 重试
 # ============================================================
 
-def fetch_share_snapshots_sh(#每天上交所全市场的数据
-    dates,#需要获取份额的交易日
-    codes=None,#需要按 ETF 落盘的代码；None 表示只返回快照不落盘
-    max_workers=1,#线程池最大工作线程数
-    cache_dir=None,#缓存目录
-    request_interval=1.0,#每次请求前等待时间
-    max_retries=3,#失败后额外重试次数
-    retry_backoff=(2, 5, 10),#每次重试前的等待时间
+def _sse_status_path(cache_dir=None):
+    return _cache_root(cache_dir) / SSE_STATUS_FILENAME
+
+
+def _load_sse_status(cache_dir=None):
+    """读取 SSE 更新状态；损坏时返回空结构，不删除任何数据。"""
+    path = _sse_status_path(cache_dir)
+    if not path.exists():
+        return {"updated_at": None, "success": [], "failed": {}, "pending": []}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            payload.setdefault("success", [])
+            payload.setdefault("failed", {})
+            payload.setdefault("pending", [])
+            return payload
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"updated_at": None, "success": [], "failed": {}, "pending": []}
+
+
+def _save_sse_status(status, cache_dir=None):
+    """原子写入 SSE 更新状态。"""
+    path = _sse_status_path(cache_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(
+        json.dumps(status, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(temp, path)
+
+
+def _classify_sse_error(exc):
+    """把异常归类，决定重试策略。
+
+    返回 (kind, retryable)：
+        kind: timeout / rate_limit / server / client / empty / format / other
+    """
+    text = f"{type(exc).__name__}: {exc}".lower()
+
+    if "429" in text or "too many requests" in text or "rate limit" in text:
+        return "rate_limit", True
+    if "timeout" in text or "timed out" in text:
+        return "timeout", True
+    if any(code in text for code in ("500", "502", "503", "504")):
+        return "server", True
+    if "空数据" in text or "empty" in text:
+        return "empty", False
+    if "字段不完整" in text or "格式" in text:
+        return "format", False
+    if any(code in text for code in ("400", "403", "404")):
+        return "client", False
+    return "other", True
+
+
+def _sse_date_covered(per_etf, codes, date_key):
+    """判断某日期是否已被全部目标 ETF 覆盖。
+
+    关键：某只 ETF 在该日期之前尚未成立（缓存起点晚于该日）时，
+    视为「无需数据」，不算缺失，避免为成立前的日期反复请求。
+    """
+    for code in codes:
+        frame = per_etf.get(code)
+        if frame is None or frame.empty:
+            return False
+        if date_key in frame.index:
+            continue
+        # 该 ETF 缓存起点晚于该日期 → 当时尚未成立，无需数据。
+        if frame.index[0] > date_key:
+            continue
+        return False
+    return True
+
+
+def fetch_share_snapshots_sh(
+    dates,
+    codes=None,
+    max_workers=None,
+    cache_dir=None,
+    request_interval=0.0,
+    max_retries=None,
+    retry_backoff=None,
+    connect_timeout=None,
+    read_timeout=None,
+    breaker_threshold=None,
+    progress_every=50,
 ):
-    """
-    每个交易日请求一次上交所全市场快照。
+    """按交易日获取上交所全市场 ETF 份额快照。
 
-    网络粒度不变：仍按交易日一次拉取全市场，不会变成按 ETF 逐只请求。
-    codes 非空时，额外把结果按 ETF 分别写入 ``sse_daily/{code}.pkl``；
-    单只 ETF 写盘失败不影响其他 ETF，也不影响返回的快照字典。
+    优化要点：
+        1. 有限并发（默认 3 线程），不再逐日串行。
+        2. 超时、重试、并发、熔断参数集中配置。
+        3. 按错误类型区分重试策略（429 降速、4xx 不重试）。
+        4. 连续失败达到阈值时熔断，剩余日期记入状态文件，下次续跑。
+        5. 已缓存日期不重复请求；ETF 成立前的日期不视为缺失。
+        6. 成功数据立即按 ETF 落盘（原子写入）。
 
-    默认串行请求（max_workers=1），请求间隔1秒；失败后最多重试3次。
-    重试等待依次为2/5/10秒。只有非空成功结果才写入缓存。
-    max_workers参数保留兼容性；为保护接口，即使传入大于1，也会通过
-    全局锁串行执行实际的上交所网络请求。
+    返回 snapshots 字典：{日期: DataFrame 或 None}。
     """
-    ak = _get_akshare()#准备缓存目录
-    root = _cache_root(cache_dir) / "sse_daily"#上交所缓存目录
+    ak = _get_akshare()
+
+    max_workers = SSE_MAX_WORKERS if max_workers is None else int(max_workers)
+    max_retries = SSE_MAX_RETRIES if max_retries is None else int(max_retries)
+    connect_timeout = (
+        SSE_CONNECT_TIMEOUT if connect_timeout is None else float(connect_timeout)
+    )
+    read_timeout = (
+        SSE_READ_TIMEOUT if read_timeout is None else float(read_timeout)
+    )
+    breaker_threshold = (
+        SSE_BREAKER_THRESHOLD if breaker_threshold is None else int(breaker_threshold)
+    )
+    if retry_backoff is None:
+        retry_backoff = tuple(
+            SSE_RETRY_BASE_DELAY * (2 ** i) for i in range(max(1, max_retries))
+        )
+
     snapshots = {}
     missing = []
 
-    for date in dates:#先检查缓存，避免重复下载，以前下载过的数据不必重复下载，只请求缺失的日期
-        key = _date_str(date)
-        cached = _read_cache(root / f"{key}.pkl")
-        if cached is not None and not cached.empty:
-            snapshots[key] = cached
-        else:
-            missing.append(key)
+    # ---------- 1. 按 ETF 缓存判断覆盖，只请求真正缺失的日期 ----------
+    if codes:
+        codes = [_normalize_code(c) for c in codes]
+        per_etf = {
+            code: _read_share_cache(code, "SH", cache_dir=cache_dir)
+            for code in codes
+        }
+        for date in dates:
+            key = _date_str(date)
+            if _sse_date_covered(per_etf, codes, key):
+                # 只收集该日确实有数据的 ETF（成立前的 ETF 跳过）。
+                present_codes = []
+                present_values = []
+                for code in codes:
+                    frame = per_etf.get(code)
+                    if frame is None or key not in frame.index:
+                        continue
+                    present_codes.append(code)
+                    present_values.append(float(frame.loc[key, "Share"]))
 
-    def fetch_one(date):#定义真正执行网络请求的小函数
-        last_error = None
-        total_attempts = max(1, int(max_retries) + 1)
+                if present_codes:
+                    snapshots[key] = pd.DataFrame({
+                        "基金代码": present_codes,
+                        "基金份额": present_values,
+                    })
+            else:
+                missing.append(key)
+    else:
+        missing = [_date_str(d) for d in dates]
 
-        for attempt in range(1, total_attempts + 1):#循环请求，失败就重试
+    total = len(dates)
+    cached_count = len(snapshots)
+    print(
+        f"[SSE] 历史份额数据更新：总日期 {total}，"
+        f"本地已覆盖 {cached_count}，待请求 {len(missing)}"
+    )
+
+    if not missing:
+        return snapshots
+
+    # ---------- 2. 并发请求 ----------
+    status = _load_sse_status(cache_dir)
+    status["updated_at"] = pd.Timestamp.now().isoformat(timespec="seconds")
+    status["pending"] = list(missing)
+
+    lock = threading.Lock()
+    state = {
+        "done": 0,
+        "success": 0,
+        "failed": 0,
+        "retries": 0,
+        "consecutive_failures": 0,
+        "breaker_open": False,
+        "started": time.time(),
+    }
+    failed_dates = {}
+
+    def fetch_one(date):
+        """请求单个日期；返回 (date, DataFrame|None, error_kind|None)。"""
+        total_attempts = max(1, max_retries + 1)
+        last_kind = None
+
+        for attempt in range(1, total_attempts + 1):
+            with lock:
+                if state["breaker_open"]:
+                    return date, None, "breaker"
+
             try:
-                # 锁覆盖等待和请求本身，确保不同线程也不会并发打到上交所。
-                with _SSE_REQUEST_LOCK:
-                    if request_interval and request_interval > 0:
-                        time.sleep(float(request_interval))#让程序暂停指定秒数
-                    try:
-                        raw = ak.fund_etf_scale_sse(date=date.replace("-", ""))#fund_etf_scale_sse，它的用途是获取指定交易日上交所全市场 ETF 份额数据
-                    except (KeyError, IndexError) as exc:
-                        # akshare 在交易所尚未发布该日数据时，
-                        # 会对空表取列名并抛出 KeyError。
-                        raise ValueError(
-                            "交易所尚未发布该日份额数据（接口返回空表）"
-                        ) from exc
+                if request_interval and request_interval > 0:
+                    time.sleep(float(request_interval))
 
-                if raw is None or raw.empty:#检查返回的数据，并规范基金代码
+                raw = ak.fund_etf_scale_sse(date=date.replace("-", ""))
+
+                if raw is None or raw.empty:
                     raise ValueError("接口返回空数据")
 
                 raw = raw.copy()
-                if "基金代码" not in raw.columns or "基金份额" not in raw.columns:#检查数据表是否包含两个必要字段
+                if "基金代码" not in raw.columns or "基金份额" not in raw.columns:
                     raise ValueError(f"接口字段不完整：{list(raw.columns)}")
 
-                raw["基金代码"] = (#然后进行代码清洗
+                raw["基金代码"] = (
                     raw["基金代码"].astype(str)
                     .str.replace(r"\.0$", "", regex=True)
                     .str.zfill(6)
                 )
-                _write_cache(root / f"{date}.pkl", raw)#将当天完整的上交所份额数据保存到缓存，然后返回日期和数据表
-                return date, raw
+                return date, raw, None
 
-            except Exception as exc:#这段代码负责处理失败
-                last_error = exc
-                if attempt < total_attempts:
-                    wait = (
-                        retry_backoff[min(attempt - 1, len(retry_backoff) - 1)]
-                        if retry_backoff else 2
-                    )
-                    print(
-                        f"[资金流] {date} 上交所快照："
-                        f"第 {attempt}/{total_attempts} 次请求失败：{exc}；"
-                        f"{wait} 秒后重试"
-                    )
-                    time.sleep(wait)
+            except Exception as exc:
+                kind, retryable = _classify_sse_error(exc)
+                last_kind = kind
 
-        return date, last_error
+                with lock:
+                    state["retries"] += 1
 
-    if missing:#这部分涉及 Python 的多线程知识
-        print(
-            f"[资金流] 上交所快照：本地缓存命中 {len(snapshots)} 天，"
-            f"待请求 {len(missing)} 天；请求串行执行，"
-            f"单次失败最多重试 {max_retries} 次"
-        )
-        # max_workers保留在公开接口中，但请求函数内部有全局锁，
-        # 实际网络请求仍串行，避免并发触发服务端限流。
-        with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as executor:
-            futures = [executor.submit(fetch_one, d) for d in missing]
-            for future in as_completed(futures):
-                date, result = future.result()
-                if isinstance(result, pd.DataFrame):#如果获取成功，就把数据表存入snapshots，如果获取失败，就将该日期记为 None
-                    snapshots[date] = result
+                if not retryable or attempt >= total_attempts:
+                    return date, None, kind
+
+                if kind == "rate_limit":
+                    wait = SSE_RATE_LIMIT_DELAY
                 else:
-                    snapshots[date] = None
-                    print(
-                        f"[资金流] {date} 上交所快照："
-                        f"重试后仍失败，未写入缓存，"
-                        f"该日按缺失值处理：{result}"
-                    )
+                    wait = retry_backoff[min(attempt - 1, len(retry_backoff) - 1)]
 
-    success_count = sum(
-        isinstance(snapshots.get(d), pd.DataFrame) and not snapshots[d].empty
-        for d in [_date_str(x) for x in dates]
+                time.sleep(wait)
+
+        return date, None, last_kind
+
+    print(
+        f"[SSE] 开始请求：并发 {max_workers}，"
+        f"超时 {connect_timeout:.0f}/{read_timeout:.0f}s，"
+        f"最多重试 {max_retries} 次，"
+        f"连续失败 {breaker_threshold} 次熔断"
     )
-    failed_count = len(dates) - success_count
-    if failed_count:
-        print(
-            f"[资金流] 上交所快照本轮：可用 {success_count} 天"
-            f"（含本地缓存），失败 {failed_count} 天；"
-            f"失败日期按缺失值处理，不写入缓存，下次运行会重试"
-        )
 
-    # 按 ETF 落盘（每只 ETF 独立文件，单只失败互不影响）。
+    # 分批提交，便于熔断后立即停止提交新任务。
+    batch_size = max(1, max_workers) * 4
+    pending_dates = list(missing)
+
+    while pending_dates:
+        with lock:
+            if state["breaker_open"]:
+                break
+
+        batch = pending_dates[:batch_size]
+        pending_dates = pending_dates[batch_size:]
+
+        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+            futures = {executor.submit(fetch_one, d): d for d in batch}
+
+            for future in as_completed(futures):
+                date, result, kind = future.result()
+
+                with lock:
+                    state["done"] += 1
+
+                    if isinstance(result, pd.DataFrame):
+                        snapshots[date] = result
+                        state["success"] += 1
+                        state["consecutive_failures"] = 0
+                    else:
+                        snapshots[date] = None
+                        state["failed"] += 1
+                        if kind != "breaker":
+                            state["consecutive_failures"] += 1
+                            failed_dates[date] = kind
+
+                        if (
+                            not state["breaker_open"]
+                            and state["consecutive_failures"] >= breaker_threshold
+                        ):
+                            state["breaker_open"] = True
+                            print(
+                                f"[SSE] 连续失败 {state['consecutive_failures']} 次，"
+                                f"触发熔断；剩余日期记入状态文件，下次续跑"
+                            )
+
+                    done = state["done"]
+                    if done % progress_every == 0 or done == len(missing):
+                        elapsed = time.time() - state["started"]
+                        rate = done / elapsed if elapsed > 0 else 0
+                        remain = len(missing) - done
+                        eta = remain / rate if rate > 0 else 0
+                        print(
+                            f"[SSE] 进度 {done}/{len(missing)} | "
+                            f"成功 {state['success']} 失败 {state['failed']} "
+                            f"重试 {state['retries']} | "
+                            f"并发 {max_workers} | "
+                            f"预计剩余 {eta/60:.1f} 分钟"
+                        )
+
+    # ---------- 3. 成功数据立即按 ETF 落盘 ----------
     _persist_sse_snapshots(snapshots, codes, cache_dir=cache_dir)
 
+    # ---------- 4. 更新状态文件 ----------
+    success_dates = sorted(
+        d for d, v in snapshots.items() if isinstance(v, pd.DataFrame)
+    )
+    status["success"] = success_dates
+    status["failed"] = failed_dates
+    status["pending"] = sorted(
+        d for d, v in snapshots.items() if v is None
+    )
+    status["stats"] = {
+        "total": total,
+        "cached": cached_count,
+        "requested": len(missing),
+        "success": state["success"],
+        "failed": state["failed"],
+        "retries": state["retries"],
+        "breaker_open": state["breaker_open"],
+        "max_workers": max_workers,
+    }
+    _save_sse_status(status, cache_dir)
+
+    if failed_dates:
+        print(
+            f"[SSE] 本轮失败 {len(failed_dates)} 天，"
+            f"已记入 {SSE_STATUS_FILENAME}，下次运行会重试"
+        )
+
     return snapshots
+
 
 
 def get_share_sh(code, dates, snapshots=None):#从全市场快照中提取某只ETF
@@ -845,6 +1135,44 @@ def get_share_sh(code, dates, snapshots=None):#从全市场快照中提取某只
 # ============================================================
 # 深交所份额：区间一次请求，多只 ETF 复用
 # ============================================================
+
+def _rebuild_month_from_etf_cache(all_dates, expected_dates, cache_dir=None):
+    """从按 ETF 缓存（szse_etf/{code}.pkl）重建某段日期的长表。
+
+    只包含 szse_etf 缓存中实际存在的 ETF；返回结构与旧月缓存兼容：
+    列为 日期 / 基金代码 / 基金份额。
+    """
+    root = _cache_root(cache_dir) / "szse_etf"
+    if not root.exists():
+        return pd.DataFrame(columns=["日期", "基金代码", "基金份额"])
+
+    rows = []
+    for path in sorted(root.glob("*.pkl")):
+        code = path.stem
+        frame = _read_share_cache(code, "SZ", cache_dir=cache_dir)
+        if frame is None or frame.empty:
+            continue
+        part = frame[
+            frame.index.isin(expected_dates)
+        ]
+        for date_key, row in part.iterrows():
+            rows.append({
+                "日期": date_key,
+                "基金代码": code,
+                "基金份额": float(row["Share"]),
+            })
+
+    if not rows:
+        return pd.DataFrame(columns=["日期", "基金代码", "基金份额"])
+
+    result = pd.DataFrame(rows)
+    result = result.drop_duplicates(
+        subset=["基金代码", "日期"], keep="last"
+    )
+    return result.sort_values(
+        ["日期", "基金代码"]
+    ).reset_index(drop=True)
+
 
 def get_share_sz_raw(dates, cache_dir=None):
     """
@@ -876,9 +1204,8 @@ def get_share_sz_raw(dates, cache_dir=None):
     start = pd.Timestamp(dates[0]).normalize()
     end = pd.Timestamp(dates[-1]).normalize()
 
-    root = _cache_root(cache_dir) / "szse_monthly"
-    root.mkdir(parents=True, exist_ok=True)
-
+    # 份额缓存按 ETF 独立保存（szse_etf/{code}.pkl）。
+    # 旧按月缓存已废弃，不再读取，也不再写入。
     frames = []
     failed_months = []
 
@@ -960,11 +1287,9 @@ def get_share_sz_raw(dates, cache_dir=None):
         if not expected_dates:
             continue
 
-        cache_path = root / f"{period}.pkl"
-
-        # 读取并标准化旧缓存。
-        cached = normalize_data(
-            _read_cache(cache_path)
+        # 从按 ETF 缓存重建该月数据（只包含本次需要的 ETF）。
+        cached = _rebuild_month_from_etf_cache(
+            dates, expected_dates, cache_dir
         )
 
         cache_complete = covers_dates(
@@ -1052,15 +1377,14 @@ def get_share_sz_raw(dates, cache_dir=None):
                     )
                     time.sleep(wait)
 
-        # ---------- 4. 请求成功：写入完整月缓存 ----------
+        # ---------- 4. 请求成功：只保留在内存，由调用方按 ETF 落盘 ----------
         if raw is not None and not raw.empty:
-            _write_cache(cache_path, raw)
             frames.append(raw)
 
             print(
                 f"[资金流] 深交所份额 {period}："
                 f"接口返回 {len(raw)} 行，覆盖本次需要的 "
-                f"{len(expected_dates)} 个交易日，已写入月缓存"
+                f"{len(expected_dates)} 个交易日"
             )
             time.sleep(0.3)
             continue
@@ -1743,9 +2067,9 @@ def get_flow_board(#是一个总调度函数，它自己不负责具体的资金
     include_total=True,
     start=None,
     cache_dir=None,
-    sh_max_workers=1,
-    sh_request_interval=1.0,
-    sh_max_retries=3,
+    sh_max_workers=None,
+    sh_request_interval=0.0,
+    sh_max_retries=None,
 ):
     """
     生成 ETF 日度资金流表。

@@ -30,12 +30,22 @@ import argparse
 import json
 import sys
 import traceback
+
+import pandas as pd
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# Windows 控制台默认 GBK，输出 ✓/✗ 等符号会抛 UnicodeEncodeError。
+# 这里把 stdout/stderr 切到 UTF-8 并容错，避免因打印失败中断更新流程。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
 
 OUTPUT = ROOT / "output"
 STATUS_PATH = OUTPUT / "cache_status.json"
@@ -121,9 +131,10 @@ def update_flow():
     )
 
     valid = detail.dropna(how="all")
-    data_until = (
-        str(valid.index.max().date()) if not valid.empty else None
-    )
+    data_until = None
+    if not valid.empty:
+        last = pd.Timestamp(valid.index.max())
+        data_until = last.strftime("%Y-%m-%d")
 
     return {
         "status": "ok" if integrity.get("complete") else "partial",
@@ -194,9 +205,13 @@ def update_macro():
         if frame is not None and not frame.empty:
             dates.append(frame.index.max())
 
+    data_until = None
+    if dates:
+        data_until = pd.Timestamp(max(dates)).strftime("%Y-%m-%d")
+
     return {
         "status": "ok",
-        "data_until": str(max(dates).date()) if dates else None,
+        "data_until": data_until,
         "detail": (
             f"收益率来源 {yield_source}；"
             f"融资融券来源 {margin_source}"
