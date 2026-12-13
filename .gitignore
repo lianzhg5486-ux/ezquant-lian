@@ -27,6 +27,10 @@ Thumbs.db
 output/
 results/
 data/
+*.csv
+*.json
+
+# 归档：本地快照与临时产物（新增文件默认不纳入版本管理）
 archive/
 
 # Jupyter

@@ -6,7 +6,7 @@
 
 首次运行会从2020年开始回补历史数据，耗时取决于交易所接口速度。
 成功获取的数据会缓存在 output/fundflow_cache，后续运行优先读取缓存。
-本程序只采集一次71只ETF明细，再由明细生成分类汇总。
+本程序只采集一次37只ETF明细，再由明细生成分类汇总。
 """
 
 import sys#导入工具与确定项目根目录
@@ -73,7 +73,7 @@ def _draw_flow_pair(fig, spec, series, title, show_year_labels=True):#核心绘�
 
 
 def plot_total_flow(board, output_path):
-    """总览：全部ETF合计日度资金流。"""
+    """总览：37只ETF合计日度资金流。"""
     series = board["合计"] if "合计" in board.columns else board.sum(axis=1, min_count=1)
     fig = plt.figure(figsize=(15, 6.2), constrained_layout=False)
     spec = fig.add_gridspec(1, 1, left=0.065, right=0.985, top=0.94, bottom=0.10)
@@ -109,12 +109,12 @@ def main():
     print(f"开始获取宽基ETF历史资金流：{start} 至今")
     print(f"ETF数量：{len(ALL_FLOW_ETF_POOL)}")
 
-    # 只进行一次全量数据采集：全部ETF明细+合计
+    # 只进行一次全量数据采集：37只ETF明细+合计
     detail = get_flow_board(
         etf_pool=ALL_FLOW_ETF_POOL,
         start=start,
         include_total=True,
-        # 并发沿用 fundflow.SSE_MAX_WORKERS（默认 3）。
+        sh_max_workers=1,
         sh_request_interval=1.0,
         sh_max_retries=3,
     )
