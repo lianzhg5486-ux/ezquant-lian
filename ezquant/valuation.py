@@ -19,6 +19,9 @@ ROE、股息率、估值状态。
 不要将当前估值回填到历史行情中用于回测。
 """
 
+import json
+from pathlib import Path
+
 import requests
 import pandas as pd
 
@@ -26,6 +29,12 @@ import pandas as pd
 VALUATION_API_URL = (
     "https://danjuanfunds.com/djapi/index_eva/dj"
 )
+
+# 本地快照缓存：看板只读，采集程序写入。
+CACHE_DIR = (
+    Path(__file__).resolve().parents[1] / "output" / "valuation_cache"
+)
+CACHE_PATH = CACHE_DIR / "danjuan_snapshot.json"
 
 VALUATION_COLUMNS = [
     "index_code",
@@ -39,6 +48,10 @@ VALUATION_COLUMNS = [
     "valuation_status",
     "valuation_date",
 ]
+
+
+class ValuationCacheError(RuntimeError):
+    """本地蛋卷估值快照缺失、损坏或不可用。"""
 
 
 # ============================================================
@@ -227,21 +240,8 @@ def _request_data(timeout=15):
 # 获取全部指数估值
 # ============================================================
 
-def get_all_index_valuations(timeout=15):
-    """
-    获取蛋卷估值中心全部指数估值。
-
-    返回：
-        pandas.DataFrame
-
-    百分位、ROE、股息率均保留接口原始小数形式。
-    例如：
-        0.68   = 68%
-        0.0301 = 3.01%
-    """
-
-    items = _request_data(timeout=timeout)
-
+def _items_to_frame(items):
+    """把蛋卷接口 items 转换为估值表。"""
     rows = []
 
     for item in items:
@@ -290,6 +290,72 @@ def get_all_index_valuations(timeout=15):
     return df
 
 
+def _read_snapshot_cache():
+    """读取本地蛋卷快照，缓存缺失或损坏时返回 None。"""
+    if not CACHE_PATH.exists():
+        return None
+
+    try:
+        payload = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+        items = payload.get("items")
+        if isinstance(items, list) and items:
+            return items
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"[蛋卷估值缓存] 读取失败 {CACHE_PATH.name}：{exc}")
+
+    return None
+
+
+def _write_snapshot_cache(items):
+    """原子写入本地蛋卷快照。"""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "fetched_at": pd.Timestamp.now().isoformat(timespec="seconds"),
+        "items": items,
+    }
+    temp_path = CACHE_PATH.with_suffix(".json.tmp")
+    temp_path.write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    temp_path.replace(CACHE_PATH)
+
+
+def get_all_index_valuations(timeout=15, local_only=False):
+    """
+    获取蛋卷估值中心全部指数估值。
+
+    返回：
+        pandas.DataFrame
+
+    百分位、ROE、股息率均保留接口原始小数形式。
+    例如：
+        0.68   = 68%
+        0.0301 = 3.01%
+
+    local_only=True 时只读本地快照，绝不联网；缓存缺失即报错。
+    """
+    if local_only:
+        items = _read_snapshot_cache()
+        if items is None:
+            raise ValuationCacheError(
+                f"蛋卷估值本地缓存缺失或已损坏：{CACHE_PATH}。"
+                "请先运行数据更新程序补齐缓存。"
+            )
+        return _items_to_frame(items)
+
+    items = _request_data(timeout=timeout)
+    _write_snapshot_cache(items)
+    return _items_to_frame(items)
+
+
+def update_valuation_cache(timeout=15):
+    """联网更新蛋卷估值本地快照，供采集程序调用。"""
+    items = _request_data(timeout=timeout)
+    _write_snapshot_cache(items)
+    return _items_to_frame(items)
+
+
 # ============================================================
 # 指数代码匹配
 # ============================================================
@@ -317,7 +383,7 @@ def _find_by_code(df, code):
 # 查询单个指数估值
 # ============================================================
 
-def get_index_valuation(name_or_code, timeout=15):
+def get_index_valuation(name_or_code, timeout=15, local_only=False):
     """
     查询单个指数估值。
 
@@ -339,7 +405,10 @@ def get_index_valuation(name_or_code, timeout=15):
         get_index_valuation("中证海外中国互联网50")
     """
 
-    df = get_all_index_valuations(timeout=timeout)
+    df = get_all_index_valuations(
+        timeout=timeout,
+        local_only=local_only,
+    )
 
     if df.empty:
         raise ValueError("蛋卷估值数据为空")

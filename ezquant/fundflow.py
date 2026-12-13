@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 import os
+import shutil
 import threading
 import time
 
@@ -39,6 +40,22 @@ HS300_FLOW_ETF_POOL = {
     "天弘300": "515330",
     "广发300": "510360",
 }
+
+# 沪深300 分类池扩展 ETF。
+# 按业务要求全部归入沪深300分类，不核实、不按跟踪指数再分类或去重。
+# 沿用与原有 ETF 完全相同的份额采集、NAV 获取、资金流计算与缓存机制：
+#   - 份额/NAV/资金流缓存均按 ETF 代码分文件（nav/{code}.pkl、etf_daily/{code}.pkl），
+#     新增代码只会创建自己的新文件，不会触碰原有 ETF 的 PKL。
+#   - 上交所快照与深交所月度份额复用同一份共享缓存，只补充缺失日期。
+HS300_EXTENDED_FLOW_ETF_POOL = {
+    f"沪深300-{code}": code
+    for code in [
+        "515380", "515390", "510350", "159925",
+        "515660", "159673", "159300", "510380",
+    ]
+}
+
+HS300_FLOW_ETF_POOL.update(HS300_EXTENDED_FLOW_ETF_POOL)
 
 #自动生成名称
 A500_FLOW_ETF_POOL = {
@@ -71,6 +88,35 @@ CSI1000_FLOW_ETF_POOL = {
     for code in ["512100", "159845", "560010", "159633", "159629"]
 }
 
+# 分类池扩展 ETF：按业务指定分类直接加入，不核实实际跟踪指数、不去重。
+# 与沪深300扩容完全一致：沿用同一套份额采集、NAV 获取、资金流计算与
+# 按代码分文件的缓存机制（nav/{code}.pkl、etf_daily/{code}.pkl）。
+CHINEXT_EXTENDED_FLOW_ETF_POOL = {
+    f"创业板-{code}": code for code in ["159971", "159908"]
+}
+CHINEXT50_EXTENDED_FLOW_ETF_POOL = {
+    f"创业板50-{code}": code for code in ["159681"]
+}
+STAR50_EXTENDED_FLOW_ETF_POOL = {
+    f"科创50-{code}": code
+    for code in [
+        "588940", "589360", "588870",
+        "589850", "588460", "588950",
+    ]
+}
+CSI500_EXTENDED_FLOW_ETF_POOL = {
+    f"中证500-{code}": code for code in ["510510", "561550", "159820"]
+}
+CSI1000_EXTENDED_FLOW_ETF_POOL = {
+    f"中证1000-{code}": code for code in ["159680"]
+}
+
+CHINEXT_FLOW_ETF_POOL.update(CHINEXT_EXTENDED_FLOW_ETF_POOL)
+CHINEXT50_FLOW_ETF_POOL.update(CHINEXT50_EXTENDED_FLOW_ETF_POOL)
+STAR50_FLOW_ETF_POOL.update(STAR50_EXTENDED_FLOW_ETF_POOL)
+CSI500_FLOW_ETF_POOL.update(CSI500_EXTENDED_FLOW_ETF_POOL)
+CSI1000_FLOW_ETF_POOL.update(CSI1000_EXTENDED_FLOW_ETF_POOL)
+
 #把八个 ETF 分类组织起来，装进一个更大的字典里，因为以后程序可以直接通过 FLOW_ETF_POOLS 获取全部八个分类，而不需要分别操作八个变量
 FLOW_ETF_POOLS = {
     "沪深300": HS300_FLOW_ETF_POOL,
@@ -89,8 +135,16 @@ ALL_FLOW_ETF_POOL = {
 
 CALENDAR_ETF = "510300" #借助沪深300 ETF 的历史行情获取交易日历，因为资金流计算需要比较相邻两个交易日的基金份额，不能简单地按自然日计算
 DEFAULT_WINDOW = 22 #默认取最近22个交易日
-DEFAULT_START = "2020-01-01" #默认历史数据起始日期
-DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "output" / "fundflow_cache" #保存已经获取的历史数据
+
+# 资金流统一计算与采集起始日期。
+# 只影响业务计算与展示区间；已有缓存中更早的历史数据原样保留，不删除、不重建。
+DEFAULT_START = "2024-01-01"
+FLOW_DISPLAY_START = "2024-01-01"
+
+OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output"
+DEFAULT_CACHE_DIR = OUTPUT_DIR / "fundflow_cache" #保存已经获取的历史数据
+FLOW_DETAIL_CSV = OUTPUT_DIR / "宽基ETF_日度资金流.csv"
+FLOW_CATEGORY_CSV = OUTPUT_DIR / "宽基ETF_指数分类日度资金流.csv"
 # 资金流计算公式版本。
 # 修改资金流计算口径时，将版本号加 1，旧缓存会自动重新计算。
 FLOW_CACHE_VERSION = 2
@@ -153,12 +207,65 @@ def _read_cache(path): #读取缓存，检查指定的缓存文件是否存在�
     return None
 
 
+def _verify_pickle_file(path, expected_type=None):
+    """校验临时文件可正常反序列化且非空。返回 (是否通过, 原因)。"""
+    try:
+        obj = pd.read_pickle(path)
+    except Exception as exc:
+        return False, f"临时文件无法读取：{exc}"
+
+    if expected_type is not None and not isinstance(obj, expected_type):
+        return False, f"临时文件类型异常：{type(obj).__name__}"
+
+    if isinstance(obj, (pd.DataFrame, pd.Series)) and obj.empty:
+        return False, "临时文件为空"
+
+    return True, ""
+
+
 def _write_cache(path, value): #保存缓存
-    """先写临时文件再原子替换，避免中断留下半个缓存。"""
+    """安全写入：临时文件 → 校验 → 备份 → 原子替换。
+
+    备份策略（明确保留策略）：
+      - 每个缓存最多保留 1 个 ``{name}.pkl.bak``，即上一个版本，用于人工回滚；
+      - 单槽覆盖，不会无限累积；
+      - 成功写入后不删除备份；
+      - 任一步失败都保留原 ``.pkl`` 不变，并清理 ``.tmp``；
+      - 写入校验失败时不会产生新的 ``.bak``。
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+
     temp = path.with_suffix(path.suffix + ".tmp")#这里是生成一个临时文件路径
-    value.to_pickle(temp)#把数据保存到临时文件中
-    os.replace(temp, path)#把临时文件替换成正式缓存文件
+    try:
+        value.to_pickle(temp)#把数据保存到临时文件中
+        ok, reason = _verify_pickle_file(temp, type(value))
+        if not ok:
+            raise RuntimeError(f"缓存写入校验失败：{reason}")
+    except Exception:
+        # 校验或序列化失败：清理临时文件，原缓存与备份都不动。
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+
+    if path.exists():
+        backup = path.with_suffix(path.suffix + ".bak")
+        try:
+            shutil.copy2(path, backup)
+        except OSError:
+            pass
+
+    try:
+        os.replace(temp, path)#把临时文件替换成正式缓存文件
+    except Exception:
+        # 替换失败：清理临时文件，保留原缓存。
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _empty_series(index, name): #生成空数据序列
@@ -1461,6 +1568,55 @@ INTERVAL_SUMMARY_COLUMNS = [
 ]
 
 
+def flow_coverage(detail_board):
+    """
+    统计分类/合计在最新交易日覆盖了多少只 ETF。
+
+    返回 ``DataFrame``，列为 ``名称``、``已覆盖``、``应覆盖``、``完整``。
+
+    份额缺失的 ETF 其资金流为 NaN。此处只做统计，不修改数据，
+    用于提示"分类或全部合计因部分 ETF 采集失败而不完整"，
+    避免把不完整数据当成完整市场总额展示。
+    """
+    if detail_board is None or detail_board.empty:
+        return pd.DataFrame(
+            columns=["名称", "已覆盖", "应覆盖", "完整"]
+        )
+
+    rows = []
+    latest = detail_board.index.max()
+    latest_row = detail_board.loc[latest]
+
+    for category, pool in FLOW_ETF_POOLS.items():
+        names = [name for name in pool if name in detail_board.columns]
+        covered = int(latest_row.reindex(names).notna().sum())
+        rows.append(
+            {
+                "名称": category,
+                "已覆盖": covered,
+                "应覆盖": len(names),
+                "完整": bool(names) and covered == len(names),
+            }
+        )
+
+    total_names = [
+        name for name in ALL_FLOW_ETF_POOL if name in detail_board.columns
+    ]
+    total_covered = int(latest_row.reindex(total_names).notna().sum())
+    rows.append(
+        {
+            "名称": "全部合计",
+            "已覆盖": total_covered,
+            "应覆盖": len(total_names),
+            "完整": bool(total_names) and total_covered == len(total_names),
+        }
+    )
+
+    return pd.DataFrame(
+        rows, columns=["名称", "已覆盖", "应覆盖", "完整"]
+    )
+
+
 def summarize_recent_flow(board):
     """汇总每一列当前区间的累计资金流。
 
@@ -1594,3 +1750,300 @@ def get_flow_report(days=DEFAULT_WINDOW, end=None):#负责生成完整的资金�
 
 def list_flow_etfs():#返回全部ETF名单的一个字典副本
     return dict(ALL_FLOW_ETF_POOL)
+
+
+# ============================================================
+# 本地缓存读写（看板只读，采集程序写入）
+# ============================================================
+
+
+class FlowCacheError(RuntimeError):
+    """本地资金流缓存缺失、损坏或不可用。"""
+
+
+# ============================================================
+# 看板只读 PKL 层
+# 与采集路径的 _read_cache 完全隔离：不建目录、不删除、不写文件。
+# ============================================================
+
+
+def _cache_dir_readonly(cache_dir=None):
+    """只返回缓存根目录，不创建目录（看板只读路径专用）。"""
+    return Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
+
+
+def _flow_pkl_path(code, cache_dir=None):
+    """返回 etf_daily/{code}.pkl 路径；不会匹配 .pkl.bak。"""
+    return (
+        _cache_dir_readonly(cache_dir)
+        / "etf_daily"
+        / f"{_normalize_code(code)}.pkl"
+    )
+
+
+def _read_flow_pkl(code, cache_dir=None):
+    """
+    只读读取 etf_daily/{code}.pkl。
+
+    与 _read_cache 的关键区别：
+      - 不创建任何目录；
+      - 读取失败只返回原因，绝不 unlink；
+      - 严格只认 {code}.pkl，不会匹配 .pkl.bak。
+
+    返回 (DataFrame[Share, NAV, Flow] 或 None, 失败原因或 "")。
+    """
+    path = _flow_pkl_path(code, cache_dir=cache_dir)
+
+    if not path.exists():
+        return None, f"缺少 {path.name}"
+
+    try:
+        raw = pd.read_pickle(path)
+    except Exception as exc:
+        return None, f"{path.name} 读取失败：{exc}"
+
+    if not isinstance(raw, pd.DataFrame) or raw.empty:
+        return None, f"{path.name} 为空或类型异常"
+
+    missing = {"Share", "NAV", "Flow"} - set(raw.columns)
+    if missing:
+        return None, f"{path.name} 缺少字段 {sorted(missing)}"
+
+    frame = raw[["Share", "NAV", "Flow"]].copy()
+    frame.index = pd.to_datetime(frame.index, errors="coerce")
+    frame = frame.loc[~frame.index.isna()].sort_index()
+    frame = frame[~frame.index.duplicated(keep="last")]
+
+    for column in ("Share", "NAV", "Flow"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+
+    # 净值 0/负数视为缺失，与采集口径一致。
+    frame["NAV"] = frame["NAV"].where(frame["NAV"] > 0)
+
+    if frame.empty:
+        return None, f"{path.name} 无有效日期"
+
+    return frame, ""
+
+
+def load_flow_board_pkl(etf_pool=None, start=None, cache_dir=None):
+    """
+    只读从 etf_daily/*.pkl 构建资金流明细表（看板唯一数据源）。
+
+    返回 (detail, status)：
+      detail: index=日期，列为 ETF 名称 + "合计"；
+      status: 每只 ETF 的读取状态（名称/代码/可用/原因/有效值）。
+
+    绝不联网、绝不写文件、绝不回退 CSV。
+    """
+    pool = ALL_FLOW_ETF_POOL if etf_pool is None else etf_pool
+
+    flows = {}
+    rows = []
+
+    for name, code in pool.items():
+        frame, reason = _read_flow_pkl(code, cache_dir=cache_dir)
+        if frame is None:
+            rows.append(
+                {
+                    "名称": name,
+                    "代码": code,
+                    "可用": False,
+                    "原因": reason,
+                    "有效值": 0,
+                }
+            )
+            continue
+
+        flows[name] = frame["Flow"]
+        rows.append(
+            {
+                "名称": name,
+                "代码": code,
+                "可用": True,
+                "原因": "",
+                "有效值": int(frame["Flow"].notna().sum()),
+            }
+        )
+
+    status = pd.DataFrame(
+        rows, columns=["名称", "代码", "可用", "原因", "有效值"]
+    )
+
+    if not flows:
+        return pd.DataFrame(), status
+
+    detail = pd.DataFrame(flows).sort_index()
+    detail.index.name = "日期"
+
+    if start:
+        detail = detail.loc[detail.index >= pd.Timestamp(start)]
+
+    if detail.empty:
+        return detail, status
+
+    detail.insert(0, "合计", detail.sum(axis=1, min_count=1))
+    return detail, status
+
+
+def load_flow_category_pkl(detail, start=None):
+    """按现有 FLOW_ETF_POOLS 从明细动态生成分类汇总（纯本地）。"""
+    if detail is None or detail.empty:
+        return pd.DataFrame()
+
+    body = detail.drop(columns=["合计"], errors="ignore")
+    category = build_flow_category_board(body)
+
+    if start:
+        category = category.loc[category.index >= pd.Timestamp(start)]
+
+    return category
+
+
+def load_flow_dashboard_data(start=FLOW_DISPLAY_START, cache_dir=None):
+    """
+    看板唯一数据入口：只读 PKL → (detail, category, status)。
+
+    缓存全不可用时抛 FlowCacheError，绝不回退 CSV。
+    """
+    detail, status = load_flow_board_pkl(start=start, cache_dir=cache_dir)
+
+    if detail.empty:
+        raise FlowCacheError(
+            "没有可用的 etf_daily 资金流缓存。请运行 "
+            "`python examples/observation/etf_flow.py` 生成缓存。"
+        )
+
+    category = load_flow_category_pkl(detail, start=start)
+    return detail, category, status
+
+
+def _read_flow_csv(path, label):
+    """读取一个资金流 CSV，返回按日期排序的数值表。"""
+    path = Path(path)
+
+    if not path.exists():
+        raise FlowCacheError(f"{label}缓存不存在：{path}")
+
+    try:
+        frame = pd.read_csv(path, index_col=0)
+    except Exception as exc:
+        raise FlowCacheError(f"{label}缓存读取失败（{path}）：{exc}") from exc
+
+    if frame.empty:
+        raise FlowCacheError(f"{label}缓存为空：{path}")
+
+    frame.index = pd.to_datetime(frame.index, errors="coerce")
+    frame = frame.loc[~frame.index.isna()]
+    frame = frame.sort_index()
+
+    for column in frame.columns:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+
+    frame.index.name = "日期"
+    return frame
+
+
+def load_flow_cache(
+    detail_path=None,
+    category_path=None,
+    start=FLOW_DISPLAY_START,
+):
+    """
+    只读加载资金流本地缓存，供看板使用，不发起任何网络请求。
+
+    返回 ``(detail, category)``，均已按 ``start`` 起截取。
+    缓存缺失或损坏时抛出 :class:`FlowCacheError`，由调用方提示用户。
+    """
+    detail = _read_flow_csv(
+        detail_path or FLOW_DETAIL_CSV,
+        "资金流明细",
+    )
+    category = _read_flow_csv(
+        category_path or FLOW_CATEGORY_CSV,
+        "资金流分类",
+    )
+
+    if start:
+        cutoff = pd.Timestamp(start)
+        detail = detail.loc[detail.index >= cutoff]
+        category = category.loc[category.index >= cutoff]
+
+    if detail.empty:
+        raise FlowCacheError(
+            f"资金流明细缓存没有 {start} 之后的可用数据。"
+        )
+
+    return detail, category
+
+
+def _merge_csv_history(new_frame, path):
+    """
+    与已有 CSV 合并，保留缓存中更早的历史行。
+
+    新数据覆盖相同日期，旧缓存中更新的日期（理论上不存在）也一并保留，
+    从而保证调整计算起始日期时不会丢失已有历史。
+    """
+    path = Path(path)
+    old = None
+
+    if path.exists():
+        try:
+            old = pd.read_csv(path, index_col=0)
+            old.index = pd.to_datetime(old.index, errors="coerce")
+            old = old.loc[~old.index.isna()]
+        except Exception:
+            old = None
+
+    if old is None or old.empty:
+        return new_frame.sort_index()
+
+    merged = new_frame.combine_first(old)
+    merged.index.name = "日期"
+    return merged.sort_index()
+
+
+def update_flow_cache(
+    start=DEFAULT_START,
+    end=None,
+    detail_path=None,
+    category_path=None,
+    cache_dir=None,
+    sh_max_workers=1,
+    sh_request_interval=1.0,
+    sh_max_retries=3,
+):
+    """
+    采集并增量更新资金流 CSV 缓存。
+
+    这是唯一会联网的资金流入口，由采集程序调用，看板不得调用。
+    返回 ``(detail, category)``：本轮计算结果与分类汇总。
+    """
+    detail = get_flow_board(
+        etf_pool=ALL_FLOW_ETF_POOL,
+        start=start,
+        end=end,
+        include_total=True,
+        cache_dir=cache_dir,
+        sh_max_workers=sh_max_workers,
+        sh_request_interval=sh_request_interval,
+        sh_max_retries=sh_max_retries,
+    )
+
+    category = build_flow_category_board(
+        detail.drop(columns=["合计"], errors="ignore")
+    )
+
+    detail_path = Path(detail_path or FLOW_DETAIL_CSV)
+    category_path = Path(category_path or FLOW_CATEGORY_CSV)
+
+    detail_out = _merge_csv_history(detail, detail_path)
+    category_out = _merge_csv_history(category, category_path)
+
+    detail_path.parent.mkdir(parents=True, exist_ok=True)
+    category_path.parent.mkdir(parents=True, exist_ok=True)
+
+    detail_out.to_csv(detail_path, encoding="utf-8-sig")
+    category_out.to_csv(category_path, encoding="utf-8-sig")
+
+    return detail_out, category_out

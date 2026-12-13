@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pandas as pd
@@ -13,6 +15,13 @@ from ezquant.jiucaishuo_live import (
 
 
 class JiucaishuoLiveTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self._cache_dir = Path(self._temp.name)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
     def test_fetches_requested_snapshot_from_categories(self):
         categories = Mock()
         categories.raise_for_status.return_value = None
@@ -34,6 +43,12 @@ class JiucaishuoLiveTests(unittest.TestCase):
         with patch(
             "ezquant.jiucaishuo_live.requests.get",
             side_effect=[categories, snapshot],
+        ), patch(
+            "ezquant.jiucaishuo_live.CACHE_DIR",
+            self._cache_dir,
+        ), patch(
+            "ezquant.jiucaishuo_live.VALUATION_CACHE_PATH",
+            self._cache_dir / "valuations.json",
         ):
             result = get_jiucaishuo_index_valuations(["000300.SH"])
 
@@ -58,6 +73,9 @@ class JiucaishuoLiveTests(unittest.TestCase):
         with patch(
             "ezquant.jiucaishuo_live.requests.get",
             return_value=response,
+        ), patch(
+            "ezquant.jiucaishuo_live.CACHE_DIR",
+            self._cache_dir,
         ):
             result = get_jiucaishuo_performance("000300.SH")
 
@@ -159,6 +177,10 @@ class JiucaishuoLiveTests(unittest.TestCase):
         self.assertAlmostEqual(row["PB百分位"], 17.04)
         self.assertAlmostEqual(row["PE评分"], 9.692)
         self.assertAlmostEqual(row["PB评分"], 8.296)
+        # 估值评分 = (PE评分 + PB评分) / 2
+        self.assertAlmostEqual(
+            row["估值评分"], (9.692 + 8.296) / 2
+        )
         self.assertAlmostEqual(row["回撤评分"], 54.3 / 64.2 * 10)
         self.assertEqual(row["估值状态"], "低估")
         self.assertEqual(row["数据来源"], "韭圈儿 + 蛋卷补缺")
@@ -188,6 +210,7 @@ class JiucaishuoLiveTests(unittest.TestCase):
 
         self.assertEqual(board.iloc[0]["PE评分"], 10)
         self.assertEqual(board.iloc[0]["PB评分"], 10)
+        self.assertEqual(board.iloc[0]["估值评分"], 10)
         self.assertEqual(board.iloc[0]["回撤评分"], 4)
 
     def test_drawdown_score_caps_current_drawdown_at_historical_max(self):
@@ -205,25 +228,30 @@ class JiucaishuoLiveTests(unittest.TestCase):
 
         self.assertEqual(board.iloc[0]["回撤评分"], 10)
 
-    def test_sums_three_scores_classifies_and_sorts_indexes(self):
+    def test_averages_pe_pb_scores_and_classifies(self):
         index_pool = {
             "低分": "LOW",
             "缺回撤": "MISSING",
-            "18分": "EIGHTEEN",
-            "24分": "TWENTYFOUR",
+            "12分": "TWELVE",
+            "16分": "SIXTEEN",
             "满分": "MAXIMUM",
         }
         valuations = {
+            # PE 1 / PB 2  -> 估值 1.5
             "LOW": {"pe": 1, "pe_pct": 90, "pb": 1, "pb_pct": 80},
+            # PE 8 / PB 6  -> 估值 7.0
             "MISSING": {"pe": 1, "pe_pct": 20, "pb": 1, "pb_pct": 40},
-            "EIGHTEEN": {"pe": 1, "pe_pct": 20, "pb": 1, "pb_pct": 40},
-            "TWENTYFOUR": {"pe": 1, "pe_pct": 0, "pb": 1, "pb_pct": 20},
+            # PE 8 / PB 6  -> 估值 7.0
+            "TWELVE": {"pe": 1, "pe_pct": 20, "pb": 1, "pb_pct": 40},
+            # PE 10 / PB 8 -> 估值 9.0
+            "SIXTEEN": {"pe": 1, "pe_pct": 0, "pb": 1, "pb_pct": 20},
+            # PE 10 / PB 10 -> 估值 10.0
             "MAXIMUM": {"pe": 1, "pe_pct": 0, "pb": 1, "pb_pct": 0},
         }
         performances = {
             "LOW": {"current_drawdown": -20, "max_drawdown": -100},
-            "EIGHTEEN": {"current_drawdown": -20, "max_drawdown": -50},
-            "TWENTYFOUR": {"current_drawdown": -30, "max_drawdown": -50},
+            "TWELVE": {"current_drawdown": -20, "max_drawdown": -50},
+            "SIXTEEN": {"current_drawdown": -30, "max_drawdown": -50},
             "MAXIMUM": {"current_drawdown": -50, "max_drawdown": -50},
         }
 
@@ -236,18 +264,62 @@ class JiucaishuoLiveTests(unittest.TestCase):
 
         self.assertEqual(
             board["指数"].tolist(),
-            ["满分", "24分", "18分", "低分", "缺回撤"],
+            ["满分", "16分", "12分", "低分", "缺回撤"],
         )
-        self.assertEqual(board.iloc[0]["总评分"], 30)
+        # 满分：估值 10 + 回撤 10 = 20
+        self.assertEqual(board.iloc[0]["估值评分"], 10)
+        self.assertEqual(board.iloc[0]["总评分"], 20)
         self.assertEqual(board.iloc[0]["评分档位"], "高性价比")
-        self.assertEqual(board.iloc[1]["总评分"], 24)
-        self.assertEqual(board.iloc[1]["评分档位"], "高性价比")
-        self.assertEqual(board.iloc[2]["总评分"], 18)
-        self.assertEqual(board.iloc[2]["评分档位"], "偏高")
-        self.assertEqual(board.iloc[3]["总评分"], 5)
+        # 16分：估值 9 + 回撤 6 = 15
+        self.assertAlmostEqual(board.iloc[1]["估值评分"], 9)
+        self.assertEqual(board.iloc[1]["总评分"], 15)
+        self.assertEqual(board.iloc[1]["评分档位"], "偏高")
+        # 12分：估值 7 + 回撤 4 = 11
+        self.assertAlmostEqual(board.iloc[2]["估值评分"], 7)
+        self.assertEqual(board.iloc[2]["总评分"], 11)
+        self.assertEqual(board.iloc[2]["评分档位"], "中等")
+        # 低分：估值 1.5 + 回撤 2 = 3.5
+        self.assertAlmostEqual(board.iloc[3]["估值评分"], 1.5)
+        self.assertEqual(board.iloc[3]["总评分"], 3.5)
         self.assertEqual(board.iloc[3]["评分档位"], "低性价比")
+        # 缺回撤：总评分留空
+        self.assertAlmostEqual(board.iloc[4]["估值评分"], 7)
         self.assertTrue(pd.isna(board.iloc[4]["总评分"]))
         self.assertTrue(pd.isna(board.iloc[4]["评分档位"]))
+
+    def test_valuation_score_requires_both_pe_and_pb(self):
+        board = build_jiucaishuo_valuation_board(
+            {"只有PE": "ONLYPE", "都缺": "NONE"},
+            {},
+            {
+                "ONLYPE": {"pe": 1, "pe_pct": 20},
+                "NONE": {"pe": 1, "pe_pct": 20},
+            },
+            {
+                "ONLYPE": {"current_drawdown": -20, "max_drawdown": -50},
+                "NONE": {"current_drawdown": -20, "max_drawdown": -50},
+            },
+        ).set_index("指数")
+
+        # PE 有值、PB 缺失 -> 估值评分不按 0 分计算，而是留空
+        self.assertAlmostEqual(board.loc["只有PE", "PE评分"], 8)
+        self.assertTrue(pd.isna(board.loc["只有PE", "PB评分"]))
+        self.assertTrue(pd.isna(board.loc["只有PE", "估值评分"]))
+        self.assertTrue(pd.isna(board.loc["只有PE", "总评分"]))
+
+        # 两项都缺 -> 同样留空
+        self.assertTrue(pd.isna(board.loc["都缺", "估值评分"]))
+
+    def test_valuation_score_is_capped_at_ten(self):
+        board = build_jiucaishuo_valuation_board(
+            {"满分": "MAX"},
+            {},
+            {"MAX": {"pe": 1, "pe_pct": 0, "pb": 1, "pb_pct": 0}},
+            {"MAX": {"current_drawdown": -50, "max_drawdown": -50}},
+        )
+
+        self.assertEqual(board.iloc[0]["估值评分"], 10)
+        self.assertEqual(board.iloc[0]["总评分"], 20)
 
 
 if __name__ == "__main__":

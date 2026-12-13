@@ -1,13 +1,31 @@
-1. 将压缩包中的文件夹内容复制到 ezquant-lian 项目根目录，保持目录结构。
-2. 在项目根目录执行：python tools/patch_fundflow_cache.py
-   该脚本修复当前月份缓存，并把 streamlit、plotly 加入 requirements.txt。
-3. 安装依赖：pip install -r requirements.txt
-4. 启动看板：streamlit run examples/observation/fundflow_dashboard.py
-          K线图     streamlit run tech_analysis/index_board.py
-5. 浏览器打开 Streamlit 显示的本地地址，通常为 http://localhost:8501。
+ezquant-lian 使用说明
+=====================
 
-首次使用：点击左侧「更新数据」采集历史数据。
-日常使用：看板先读取 output/ 下的 CSV；需要更新时点击「更新数据」。
-历史完整月份继续读取缓存，当前自然月重新请求并覆盖缓存。
-图表支持悬停、缩放、日期筛选、日度数据查看和 CSV 下载。
-PNG 原有脚本不受影响。建议本地验证后再提交 GitHub。
+1. 安装依赖（项目根目录执行）
+   pip install -r requirements.txt
+
+2. 更新本地缓存（唯一联网步骤，可重复执行做增量更新）
+   python examples/observation/update_caches.py            # 全部
+   python examples/observation/update_caches.py flow       # 仅资金流
+   python examples/observation/update_caches.py valuation  # 宽基估值
+   python examples/observation/update_caches.py industry   # 行业估值
+   python examples/observation/update_caches.py macro      # 宏观与融资融券
+   python examples/observation/update_caches.py value      # 性价比看板
+
+   资金流也可单独采集：
+   python examples/observation/etf_flow.py
+
+3. 启动看板（只读本地缓存，不会联网）
+   python -m streamlit run examples/observation/fundflow_dashboard.py
+   浏览器打开 http://localhost:8501
+
+4. 技术分析
+   python -m tech_analysis
+   python tech_analysis/generate_data.py
+   python -m streamlit run tech_analysis/index_board.py
+
+说明
+----
+- 看板只读取 output/ 下的缓存；缓存缺失或损坏时会提示，不会自动联网。
+- 资金流统一计算与采集起始日期为 2024-01-01；缓存中更早的历史数据原样保留。
+- 不要删除、移动、覆盖或重建 output/ 目录中的已有缓存。

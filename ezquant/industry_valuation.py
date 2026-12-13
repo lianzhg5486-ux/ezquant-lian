@@ -351,6 +351,7 @@ def get_industry_valuation_data(
     force_refresh: bool = False,
     allow_stale: bool = True,
     timeout: int = DEFAULT_TIMEOUT,
+    local_only: bool = False,
 ) -> dict[str, Any]:
     """返回行业估值快照，优先使用本地缓存。
 
@@ -360,9 +361,25 @@ def get_industry_valuation_data(
         True 时跳过新鲜缓存，直接联网更新。
     allow_stale:
         联网更新失败时，是否允许使用过期缓存。
+    local_only:
+        True 时只读本地缓存，绝不联网；缓存缺失即报错。
+        看板固定使用该模式。
     """
 
     cached = _read_cache()
+
+    if local_only:
+        if cached is None:
+            raise RuntimeError(
+                f"行业估值本地缓存缺失或已损坏：{CACHE_PATH}。"
+                "请先运行数据更新程序补齐缓存。"
+            )
+        print(
+            f"[行业估值缓存] 只读模式：{len(cached['indices'])} 个指数，"
+            f"截至 {cached.get('api', {}).get('data_as_of', '未知')}"
+        )
+        return _with_cache_status(cached, cache_hit=True)
+
     if cached is not None and not force_refresh and _cache_is_fresh(cached):
         print(
             f"[行业估值缓存] 命中缓存：{len(cached['indices'])} 个指数，"

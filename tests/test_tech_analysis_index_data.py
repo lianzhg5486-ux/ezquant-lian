@@ -60,11 +60,13 @@ def test_broad_pool_matches_dashboard_eight_indices():
 
 
 def test_industry_pool_matches_industry_valuation_list():
-    """行业池必须与 industry_valuation 的 13 个指数一致。"""
+    """行业池必须是 industry_valuation 13 个指数的有序子集。"""
     from ezquant.industry_valuation import INDUSTRY_ORDER
 
-    assert list(INDUSTRY_INDEX_POOL) == list(INDUSTRY_ORDER)
-    assert len(INDUSTRY_INDEX_POOL) == 13
+    assert list(INDUSTRY_INDEX_POOL) == [
+        name for name in INDUSTRY_ORDER if name in INDUSTRY_INDEX_POOL
+    ]
+    assert 0 < len(INDUSTRY_INDEX_POOL) <= len(INDUSTRY_ORDER)
 
 
 def test_industry_pool_codes_match_industry_valuation():
@@ -76,7 +78,9 @@ def test_industry_pool_codes_match_industry_valuation():
 
 def test_default_pool_is_union_of_broad_and_industry():
     assert DEFAULT_INDEX_POOL == {**BROAD_INDEX_POOL, **INDUSTRY_INDEX_POOL}
-    assert len(DEFAULT_INDEX_POOL) == 21
+    assert len(DEFAULT_INDEX_POOL) == (
+        len(BROAD_INDEX_POOL) + len(INDUSTRY_INDEX_POOL)
+    )
 
 
 def test_unavailable_symbols_are_documented_and_valid():

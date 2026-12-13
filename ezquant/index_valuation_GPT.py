@@ -683,6 +683,7 @@ def get_index_valuation_history(
     timeout=DEFAULT_TIMEOUT,
     force_refresh=False,
     allow_stale=True,
+    local_only=False,
 ):
     """
     获取单个指数的每日 PE/PB 历史序列。
@@ -707,6 +708,10 @@ def get_index_valuation_history(
         allow_stale:
             接口失败时是否允许使用旧缓存。
 
+        local_only:
+            True 时只读本地缓存，绝不联网；缓存缺失即报错。
+            看板固定使用该模式。
+
     返回字段：
         name
         index_code
@@ -730,8 +735,20 @@ def get_index_valuation_history(
 
     cached = _read_cache(path)
 
+    if local_only:
+        if cached is None or cached.empty:
+            raise RuntimeError(
+                f"{name} {metric} 本地缓存缺失或已损坏：{path}。"
+                "请先运行数据更新程序补齐缓存。"
+            )
+        history = cached.copy()
+        print(
+            f"[指数估值缓存] {name} {metric}："
+            f"只读模式读取本地缓存 {len(history)} 条"
+        )
+
     # 1. 缓存有效且不要求强制刷新，直接使用。
-    if (
+    elif (
         cached is not None
         and not force_refresh
         and _cache_is_fresh(cached)
@@ -903,6 +920,7 @@ def get_index_valuation(
     timeout=DEFAULT_TIMEOUT,
     force_refresh=False,
     allow_stale=True,
+    local_only=False,
 ):
     """
     获取单个指数 PE/PB 汇总。
@@ -944,6 +962,7 @@ def get_index_valuation(
     timeout=timeout,
     force_refresh=force_refresh,
     allow_stale=allow_stale,
+    local_only=local_only,
 )
 
         stats = _calculate_valuation_stats(history)
@@ -1098,6 +1117,7 @@ def get_all_index_valuations(
     force_refresh=False,
     allow_stale=True,
     continue_on_error=True,
+    local_only=False,
 ):
     """
     批量获取八大指数估值。
@@ -1106,6 +1126,7 @@ def get_all_index_valuations(
     避免单个指数接口异常导致整个看板无法使用。
 
     continue_on_error=False 时，遇到错误直接抛出异常。
+    local_only=True 时只读本地缓存，绝不联网。
     """
     frames = []
 
@@ -1123,6 +1144,7 @@ def get_all_index_valuations(
                 timeout=timeout,
                 force_refresh=force_refresh,
                 allow_stale=allow_stale,
+                local_only=local_only,
             )
 
             frames.append(result)
@@ -1157,9 +1179,10 @@ def get_all_index_valuation_histories(
     force_refresh=False,
     allow_stale=True,
     continue_on_error=True,
+    local_only=False,
 ):
     """
-    批量获取八个指数的 PE/PB 历史序列。
+    批量获取宽基估值池（含沪深300扩展 ETF）的 PE/PB 历史序列。
 
     返回：
         dict
@@ -1191,6 +1214,7 @@ def get_all_index_valuation_histories(
                         timeout=timeout,
                         force_refresh=force_refresh,
                         allow_stale=allow_stale,
+                        local_only=local_only,
                     )
                 )
 

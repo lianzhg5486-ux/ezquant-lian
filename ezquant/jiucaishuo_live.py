@@ -1,6 +1,8 @@
 """韭圈儿性价比看板实时估值与回撤数据。"""
 
+import json
 import math
+from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
@@ -17,6 +19,46 @@ HEADERS = {
     "Referer": "https://funddb.cn/",
     "Accept": "application/json",
 }
+
+# 本地快照缓存：看板只读，采集程序写入。
+CACHE_DIR = (
+    Path(__file__).resolve().parents[1] / "output" / "jiucaishuo_cache"
+)
+VALUATION_CACHE_PATH = CACHE_DIR / "valuations.json"
+
+
+class JiucaishuoCacheError(RuntimeError):
+    """本地韭圈儿快照缺失、损坏或不可用。"""
+
+
+def _performance_cache_path(period):
+    return CACHE_DIR / f"performance_{period}.json"
+
+
+def _read_json_cache(path):
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        data = payload.get("data")
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"[韭圈儿缓存] 读取失败 {path.name}：{exc}")
+        return None
+
+
+def _write_json_cache(path, data):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "fetched_at": pd.Timestamp.now().isoformat(timespec="seconds"),
+        "data": data,
+    }
+    temp_path = path.with_suffix(".json.tmp")
+    temp_path.write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    temp_path.replace(path)
 
 VALUATION_BOARD_COLUMNS = [
     "指数",
@@ -39,6 +81,7 @@ VALUATION_BOARD_COLUMNS = [
     "回撤区间",
     "PE评分",
     "PB评分",
+    "估值评分",
     "回撤评分",
     "总评分",
     "评分档位",
@@ -107,14 +150,30 @@ def _request_json(path, params=None, timeout=15):
     return payload
 
 
-def get_jiucaishuo_index_valuations(index_codes, timeout=15):
-    """获取指定指数的韭圈儿实时估值快照，结果按标准化代码索引。"""
+def get_jiucaishuo_index_valuations(index_codes, timeout=15, local_only=False):
+    """获取指定指数的韭圈儿实时估值快照，结果按标准化代码索引。
+
+    local_only=True 时只读本地快照，绝不联网；缓存缺失即报错。
+    """
     target_codes = {
         normalize_index_code(code)
         for code in index_codes
     }
     if not target_codes:
         return {}
+
+    if local_only:
+        cached = _read_json_cache(VALUATION_CACHE_PATH)
+        if cached is None:
+            raise JiucaishuoCacheError(
+                f"韭圈儿估值本地缓存缺失或已损坏：{VALUATION_CACHE_PATH}。"
+                "请先运行数据更新程序补齐缓存。"
+            )
+        return {
+            code: row
+            for code, row in cached.items()
+            if code in target_codes
+        }
 
     categories_payload = _request_json(
         "index-valuation/categories",
@@ -163,16 +222,40 @@ def get_jiucaishuo_index_valuations(index_codes, timeout=15):
         if target_codes.issubset(valuations):
             break
 
+    if valuations:
+        merged = dict(_read_json_cache(VALUATION_CACHE_PATH) or {})
+        merged.update(valuations)
+        _write_json_cache(VALUATION_CACHE_PATH, merged)
+
     return valuations
 
 
-def get_jiucaishuo_performance(code, period="y10", timeout=15):
-    """获取指定周期的表现序列，并提取最新一日回撤。"""
-    payload = _request_json(
-        "index-valuation/performance",
-        params={"code": code, "period": period},
-        timeout=timeout,
-    )
+def get_jiucaishuo_performance(code, period="y10", timeout=15, local_only=False):
+    """获取指定周期的表现序列，并提取最新一日回撤。
+
+    local_only=True 时只读本地快照，绝不联网；缓存缺失即报错。
+    """
+    cache_path = _performance_cache_path(period)
+    normalized = normalize_index_code(code)
+
+    if local_only:
+        cached = _read_json_cache(cache_path)
+        if not cached or normalized not in cached:
+            raise JiucaishuoCacheError(
+                f"韭圈儿回撤本地缓存缺少 {code}（周期 {period}）："
+                f"{cache_path}。请先运行数据更新程序补齐缓存。"
+            )
+        payload = cached[normalized]
+    else:
+        payload = _request_json(
+            "index-valuation/performance",
+            params={"code": code, "period": period},
+            timeout=timeout,
+        )
+
+        cached = dict(_read_json_cache(cache_path) or {})
+        cached[normalized] = payload
+        _write_json_cache(cache_path, cached)
 
     if payload.get("period") != period:
         raise ValueError(
@@ -418,7 +501,8 @@ def build_jiucaishuo_valuation_board(
             if performance
             else np.nan
         )
-        total_score = _total_score(pe_score, pb_score, drawdown_score)
+        valuation_score = _valuation_score(pe_score, pb_score)
+        total_score = _total_score(valuation_score, drawdown_score)
         rows.append({
             "指数": name,
             "代码": (
@@ -476,6 +560,7 @@ def build_jiucaishuo_valuation_board(
             ),
             "PE评分": pe_score,
             "PB评分": pb_score,
+            "估值评分": valuation_score,
             "回撤评分": drawdown_score,
             "总评分": total_score,
             "评分档位": _score_tier(total_score),
@@ -506,10 +591,26 @@ def _score_drawdown(current_drawdown, max_drawdown):
     return min(10, max(0, abs(current) / abs(maximum) * 10))
 
 
-def _total_score(pe_score, pb_score, drawdown_score):
+def _valuation_score(pe_score, pb_score):
+    """估值评分 = (PE评分 + PB评分) / 2，满分 10。
+
+    PE/PB 各自评分算法不变，仅对两者取平均。
+    任一项缺失时返回 NaN（不把缺失当作 0 分参与平均）。
+    """
+    pe = _to_number(pe_score)
+    pb = _to_number(pb_score)
+    if pd.isna(pe) or pd.isna(pb):
+        return np.nan
+    return (pe + pb) / 2
+
+
+def _total_score(valuation_score, drawdown_score):
+    """总评分 = 估值评分 + 回撤评分，满分 20。
+
+    任一分项缺失时返回 NaN，保持"缺失不按 0 分计算"的原有规则。
+    """
     scores = [_to_number(score) for score in (
-        pe_score,
-        pb_score,
+        valuation_score,
         drawdown_score,
     )]
     if any(pd.isna(score) for score in scores):
@@ -518,15 +619,16 @@ def _total_score(pe_score, pb_score, drawdown_score):
 
 
 def _score_tier(total_score):
+    """按满分 20 分五等分划档。"""
     score = _to_number(total_score)
     if pd.isna(score):
         return None
-    if score < 6:
+    if score < 4:
         return "低性价比"
-    if score < 12:
+    if score < 8:
         return "偏低"
-    if score < 18:
+    if score < 12:
         return "中等"
-    if score < 24:
+    if score < 16:
         return "偏高"
     return "高性价比"

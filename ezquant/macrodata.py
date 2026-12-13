@@ -25,6 +25,10 @@ MARGIN_SERIES = (
 )
 
 
+class MacroCacheError(RuntimeError):
+    """本地宏观缓存缺失、损坏或不可用。"""
+
+
 def _read_json_cache(path, ttl=CACHE_TTL):
     if not path.exists():
         return None
@@ -35,6 +39,18 @@ def _read_json_cache(path, ttl=CACHE_TTL):
             return None
         return payload.get("data")
     except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+def _read_json_cache_any_age(path):
+    """只读模式使用：忽略有效期，直接返回缓存数据。"""
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        data = payload.get("data")
+        return data if isinstance(data, dict) else None
+    except (json.JSONDecodeError, TypeError, ValueError, OSError):
         return None
 
 
@@ -191,8 +207,20 @@ def fetch_akshare_yields(timeout=20):
     }
 
 
-def get_macro_yield_data(force_refresh=False):
-    """优先目标站，失败时回退 AKShare，并保留本地缓存。"""
+def get_macro_yield_data(force_refresh=False, local_only=False):
+    """优先目标站，失败时回退 AKShare，并保留本地缓存。
+
+    local_only=True 时只读本地缓存，绝不联网；缓存缺失即报错。
+    """
+    if local_only:
+        cached = _read_json_cache_any_age(CACHE_PATH)
+        if not cached:
+            raise MacroCacheError(
+                f"宏观收益率本地缓存缺失或已损坏：{CACHE_PATH}。"
+                "请先运行数据更新程序补齐缓存。"
+            )
+        return cached
+
     cached = None if force_refresh else _read_json_cache(CACHE_PATH)
     if cached:
         return cached
@@ -250,9 +278,12 @@ def series_percentile(series):
     return float((values <= values.iloc[-1]).mean() * 100)
 
 
-def get_ten_year_yield_frame(years=10, force_refresh=False):
+def get_ten_year_yield_frame(years=10, force_refresh=False, local_only=False):
     """返回统一索引的中国和美国10年期收益率及利差。"""
-    data = get_macro_yield_data(force_refresh=force_refresh)
+    data = get_macro_yield_data(
+        force_refresh=force_refresh,
+        local_only=local_only,
+    )
 
     china = points_to_series(
         data.get("treasury_10y", []),
@@ -350,8 +381,20 @@ def fetch_akshare_margin():
     }
 
 
-def get_macro_margin_data(force_refresh=False):
-    """优先目标站，失败时用交易所汇总回退，并保留本地缓存。"""
+def get_macro_margin_data(force_refresh=False, local_only=False):
+    """优先目标站，失败时用交易所汇总回退，并保留本地缓存。
+
+    local_only=True 时只读本地缓存，绝不联网；缓存缺失即报错。
+    """
+    if local_only:
+        cached = _read_json_cache_any_age(MARGIN_CACHE_PATH)
+        if not cached:
+            raise MacroCacheError(
+                f"融资融券本地缓存缺失或已损坏：{MARGIN_CACHE_PATH}。"
+                "请先运行数据更新程序补齐缓存。"
+            )
+        return cached
+
     cached = None if force_refresh else _read_json_cache(
         MARGIN_CACHE_PATH
     )
@@ -377,9 +420,12 @@ def get_macro_margin_data(force_refresh=False):
     return normalized
 
 
-def get_margin_frame(years=10, force_refresh=False):
+def get_margin_frame(years=10, force_refresh=False, local_only=False):
     """返回统一索引的融资余额、融券余额和融资额占流通市值。"""
-    data = get_macro_margin_data(force_refresh=force_refresh)
+    data = get_macro_margin_data(
+        force_refresh=force_refresh,
+        local_only=local_only,
+    )
 
     frame = pd.DataFrame(
         {

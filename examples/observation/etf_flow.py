@@ -1,11 +1,12 @@
 """
-宽基 ETF 历史资金流看板
-======================
+宽基 ETF 历史资金流采集程序
+============================
 运行：
     python examples/observation/etf_flow.py
 
-首次运行会从2020年开始回补历史数据，耗时取决于交易所接口速度。
-成功获取的数据会缓存在 output/fundflow_cache，后续运行优先读取缓存。
+本程序是资金流数据的独立采集入口，会联网并从 2024-01-01 起增量更新缓存。
+看板不调用本程序，只读取 output/ 下已经生成的缓存。
+已有 CSV 中更早的历史行会原样保留，不会被本次结果截断。
 本程序只采集一次37只ETF明细，再由明细生成分类汇总。
 """
 
@@ -25,9 +26,10 @@ from ezquant.fundflow import (#导入资金流函数，从 ezquant.fundflow 这�
     ALL_FLOW_ETF_POOL,
     FLOW_ETF_POOLS,
     DEFAULT_START,
-    get_flow_board,
-    build_flow_category_board,
+    FLOW_DETAIL_CSV,
+    FLOW_CATEGORY_CSV,
     format_flow_board,
+    update_flow_cache,
 )
 
 #到这里，程序还没有开始获取ETF数据，也没有绘制图表。它只是完成了运行环境准备和工具导入
@@ -109,22 +111,18 @@ def main():
     print(f"开始获取宽基ETF历史资金流：{start} 至今")
     print(f"ETF数量：{len(ALL_FLOW_ETF_POOL)}")
 
-    # 只进行一次全量数据采集：37只ETF明细+合计
-    detail = get_flow_board(
-        etf_pool=ALL_FLOW_ETF_POOL,
+    # 采集并增量更新缓存；已有 CSV 中更早的历史行保留。
+    detail, category = update_flow_cache(
         start=start,
-        include_total=True,
+        detail_path=FLOW_DETAIL_CSV,
+        category_path=FLOW_CATEGORY_CSV,
         sh_max_workers=1,
         sh_request_interval=1.0,
         sh_max_retries=3,
     )
-    detail_csv = output / "宽基ETF_日度资金流.csv"
-    detail.to_csv(detail_csv, encoding="utf-8-sig")
 
-    # 分类汇总完全由detail内存数据计算，不再请求交易所或净值接口
-    category = build_flow_category_board(detail.drop(columns=["合计"], errors="ignore"))
-    category_csv = output / "宽基ETF_指数分类日度资金流.csv"
-    category.to_csv(category_csv, encoding="utf-8-sig")
+    detail_csv = FLOW_DETAIL_CSV
+    category_csv = FLOW_CATEGORY_CSV
 
     total_png = output / "宽基ETF_全部资金流.png"
     category_png = output / "宽基ETF_指数分类资金流.png"

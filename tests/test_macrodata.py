@@ -42,7 +42,7 @@ def test_ten_year_yield_frame_combines_and_calculates_spread(monkeypatch):
     monkeypatch.setattr(
         macrodata,
         "get_macro_yield_data",
-        lambda force_refresh=False: {
+        lambda force_refresh=False, local_only=False: {
             "source": "test",
             "treasury_10y": [
                 ["2026-12-01", 1.5],
@@ -155,7 +155,7 @@ def test_margin_frame_combines_and_trims_window(monkeypatch):
     monkeypatch.setattr(
         macrodata,
         "get_macro_margin_data",
-        lambda force_refresh=False: {
+        lambda force_refresh=False, local_only=False: {
             "source": "test",
             "margin_balance": [
                 ["2016-12-01", 9400.0],
@@ -201,7 +201,7 @@ def test_margin_frame_keeps_empty_ratio_column(monkeypatch):
     monkeypatch.setattr(
         macrodata,
         "get_macro_margin_data",
-        lambda force_refresh=False: {
+        lambda force_refresh=False, local_only=False: {
             "source": "AKShare 沪深交易所汇总",
             "margin_balance": [["2026-12-01", 20181.15]],
             "securities_balance": [["2026-12-01", 229.08]],
