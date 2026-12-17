@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>EAQUANT · 资金流与性价比看板</title>
+<title>EAQUANT · 资金规模与性价比看板</title>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
 <style>
   :root{
@@ -124,6 +124,37 @@
   .chart.note-only{display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:13px;height:430px}
   @media(max-width:820px){.chart{height:360px}}
 
+  /* ---------- 子图网格（每行两个） ---------- */
+  .sub-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px;margin-top:18px}
+  .sub-card{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+  .sub-card .sub-head{padding:12px 16px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;gap:8px}
+  .sub-card .sub-head .bar{display:inline-block;width:3px;height:13px;background:var(--accent);border-radius:2px}
+  .sub-card .sub-head .t{font-size:13px;font-weight:600;color:var(--text)}
+  .sub-card .sub-head .m{margin-left:auto;font-size:11px;color:var(--text-3);font-family:var(--mono)}
+  .sub-card .chart{height:300px}
+  @media(max-width:1000px){.sub-grid{grid-template-columns:1fr}}
+
+  /* ---------- 技术分析 ---------- */
+  .ind-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .ind-chip{
+    display:inline-flex;align-items:center;gap:7px;cursor:pointer;user-select:none;
+    background:var(--bg-soft);border:1px solid var(--border);border-radius:7px;
+    padding:6px 11px;font-size:12.5px;color:var(--text-2);transition:all .16s;
+  }
+  .ind-chip:hover{border-color:var(--accent);color:var(--text)}
+  .ind-chip.on{background:var(--accent-soft);border-color:var(--accent);color:#cfe6ff}
+  .ind-chip .dotm{width:8px;height:8px;border-radius:50%;background:var(--text-3);flex:none}
+  .ind-chip.on .dotm{background:var(--accent);box-shadow:0 0 7px var(--accent)}
+  .ind-chip.main.on .dotm{background:var(--gold);box-shadow:0 0 7px var(--gold)}
+  .tech-chart{width:100%}
+  #techChart{height:600px}
+  .tech-sub-meta{font-size:11px;color:var(--text-3);font-family:var(--mono);text-align:right;padding:2px 8px 0;min-height:16px}
+  .tech-empty{display:flex;align-items:center;justify-content:center;height:200px;color:var(--text-3);font-size:12.5px;border:1px dashed var(--border);border-radius:10px}
+  .ind-select{width:132px;min-width:132px;height:72px;font-size:11px;padding:4px 6px;line-height:1.5}
+  .ind-select-single{min-width:116px}
+  .quick button.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+  @media(max-width:820px){#techChart{height:500px}}
+
   /* ---------- 表格 ---------- */
   .table-wrap{width:100%;overflow-x:auto}
   table{width:100%;border-collapse:collapse;font-size:12.5px;white-space:nowrap}
@@ -179,26 +210,27 @@
 <div id="loading"><div class="spinner"></div><p>正在加载本地数据快照…</p></div>
 
 <header class="topbar">
-  <div class="brand"><b>EA<span>QUANT</span></b><small>ETF 资金流 · 指数性价比</small></div>
+  <div class="brand"><b>EA<span>QUANT</span></b><small>ETF 资金规模 · 指数性价比</small></div>
   <nav class="nav">
-    <button class="active" data-tab="flow">资金流</button>
+    <button class="active" data-tab="flow">资金规模</button>
     <button data-tab="valuation">性价比</button>
+    <button data-tab="technical">技术分析</button>
   </nav>
   <div class="topbar-meta">
-    <span id="metaFlow"><span class="dot"></span>资金流 —</span>
+    <span id="metaFlow"><span class="dot"></span>资金规模 —</span>
     <span id="metaVal">性价比 —</span>
   </div>
 </header>
 
 <main>
-  <!-- ============ 资金流看板 ============ -->
+  <!-- ============ 资金规模看板 ============ -->
   <section class="section active" id="sec-flow">
     <div class="banner err" id="flowBanner"></div>
 
     <div class="panel">
       <div class="panel-head">
-        <span class="panel-title"><span class="bar"></span>资金流筛选</span>
-        <span class="panel-sub">数据源：本地 PKL 缓存 · 单位：亿元 · 红=净流入 绿=净流出</span>
+        <span class="panel-title"><span class="bar"></span>资金规模筛选</span>
+        <span class="panel-sub">数据源：本地 PKL 缓存 · 单位：亿元 · 规模=净值×份额/1e8（时点存量，非资金流）</span>
       </div>
       <div class="panel-body">
         <div class="filter-row">
@@ -213,7 +245,7 @@
           <div class="field"><label>单只 ETF</label><select id="etfSelect"><option value="">— 未选择 —</option></select></div>
         </div>
         <div style="margin-top:16px">
-          <div class="field"><label style="margin-bottom:8px">资金流分类</label>
+          <div class="field"><label style="margin-bottom:8px">资金规模分类</label>
             <div class="seg" id="catSeg"></div>
           </div>
         </div>
@@ -224,7 +256,15 @@
 
     <div class="panel">
       <div class="panel-head">
-        <span class="panel-title"><span class="bar"></span><span id="chartTitle">累计资金流与每日变化</span></span>
+        <span class="panel-title"><span class="bar"></span>区间资金规模汇总</span>
+        <span class="panel-sub">规模为每日时点存量 · 变化=最新规模−期初规模 · 区间起止跟随日期筛选 · 点击表头排序</span>
+      </div>
+      <div class="table-wrap"><table id="intervalTable"></table></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title"><span class="bar"></span><span id="chartTitle">资金规模与较上日变化</span></span>
         <span class="panel-sub" id="chartSub"></span>
         <span class="spacer"></span>
         <span class="panel-sub">滚轮 / 拖拽下方滑块缩放 · 双击重置</span>
@@ -232,21 +272,7 @@
       <div class="panel-body"><div class="chart" id="flowChart"></div></div>
     </div>
 
-    <div class="panel">
-      <div class="panel-head">
-        <span class="panel-title"><span class="bar"></span>区间累计资金流汇总</span>
-        <span class="panel-sub">区间口径由现有 recent_flow_window 计算 · 点击表头排序</span>
-      </div>
-      <div class="table-wrap"><table id="intervalTable"></table></div>
-    </div>
-
-    <div class="panel">
-      <div class="panel-head">
-        <span class="panel-title"><span class="bar"></span>每日资金流明细</span>
-        <span class="panel-sub" id="detailSub"></span>
-      </div>
-      <div class="table-wrap"><table id="detailTable"></table></div>
-    </div>
+    <div class="sub-grid" id="subChartGrid"></div>
   </section>
 
   <!-- ============ 性价比看板 ============ -->
@@ -285,11 +311,63 @@
       <div class="panel-body"><div class="notes" id="formulaNotes"></div></div>
     </div>
   </section>
+
+  <!-- ============ 技术分析看板 ============ -->
+  <section class="section" id="sec-technical">
+    <div class="banner warn" id="techBanner"></div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title"><span class="bar"></span>技术分析筛选</span>
+        <span class="panel-sub">行情来自本地缓存 · 指标由现有 tech_analysis 计算 · 不联网、不重复下载 · <span id="techRangeHint"></span></span>
+      </div>
+      <div class="panel-body">
+        <div class="filter-row">
+          <div class="field"><label>指数</label><select id="techIndex"></select></div>
+          <div class="field"><label>快捷区间</label>
+            <div class="quick" id="techQuick">
+              <button data-range="63">近3月</button><button data-range="126">近6月</button>
+              <button data-range="252">近1年</button><button data-range="all">全部</button>
+            </div>
+          </div>
+          <div class="field"><label>起始日期</label><input type="date" id="techStart"></div>
+          <div class="field"><label>结束日期</label><input type="date" id="techEnd"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stats" id="techStats"></div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title"><span class="bar"></span><span id="techKlineTitle">K 线走势</span></span>
+        <span class="panel-sub" id="techKlineSub"></span>
+        <span class="spacer"></span>
+        <label for="techMainIndSelect" style="font-size:11px;color:var(--text-3);letter-spacing:.5px">主图指标</label>
+        <select class="ind-select" id="techMainIndSelect" multiple title="按住 Ctrl 可多选，叠加到 K 线"></select>
+        <span id="techRegWrap" style="display:none;align-items:center;gap:6px">
+          <label style="font-size:11px;color:var(--text-3)">回归周期</label>
+          <select id="techRegPeriod" style="min-width:76px">
+            <option value="20">20 日</option>
+            <option value="25" selected>25 日</option>
+            <option value="60">60 日</option>
+            <option value="120">120 日</option>
+          </select>
+        </span>
+        <label for="techSubIndSelect" style="font-size:11px;color:var(--text-3);letter-spacing:.5px">副图指标</label>
+        <select class="ind-select-single" id="techSubIndSelect"></select>
+      </div>
+      <div class="panel-body">
+        <div class="tech-chart" id="techChart"></div>
+        <div class="tech-sub-meta" id="techSubMeta"></div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <footer>
-  <b>数据说明：</b>本页为只读看板，全部数值来自项目本地缓存快照，不联网采集、不触发更新、不重新计算评分或资金流口径。
-  资金流为基于 ETF 份额与单位净值的估算值，非交易所官方净申赎金额。<br>
+  <b>数据说明：</b>本页为只读看板，全部数值来自项目本地缓存快照，不联网采集、不触发更新、不重新计算评分或资金规模口径。
+  资金规模 = 单位净值 × 基金份额 ÷ 1e8，是每日时点存量，不是资金流，也不是累计资金流。<br>
   <b>免责声明：</b>本项目仅用于学习与量化研究，不构成任何投资建议。历史数据不代表未来表现。
 </footer>
 
@@ -312,10 +390,9 @@
     const n=Number(v); return (n>0?'+':'')+fmtNum(n,d);
   }
   function cls(v){ return v>0?'up':(v<0?'down':'flat'); }
-  function dirText(v){ return v>0?'净流入':(v<0?'净流出':'持平'); }
 
   /* ---------- Tab 切换 ---------- */
-  let flowChart=null;
+  let flowChart=null, subCharts=[], techChart=null;
   $$('.nav button').forEach(btn=>{
     btn.addEventListener('click',()=>{
       $$('.nav button').forEach(b=>b.classList.remove('active'));
@@ -323,7 +400,9 @@
       const tab=btn.dataset.tab;
       $$('.section').forEach(s=>s.classList.remove('active'));
       $('#sec-'+tab).classList.add('active');
-      if(tab==='flow' && flowChart) setTimeout(()=>flowChart.resize(),30);
+      if(tab==='flow') setTimeout(()=>{ if(flowChart) flowChart.resize(); subCharts.forEach(c=>c.resize()); },30);
+      // 技术分析在隐藏容器上初始化会导致图表宽高为 0，切到本页时重绘一次。
+      if(tab==='technical') setTimeout(()=>{ renderTech(); if(techChart)techChart.resize(); },30);
     });
   });
 
@@ -333,6 +412,7 @@
     if(!D){ showFatal('未找到本地数据快照。请先在项目根目录运行 <code>python web/export_data.py</code> 生成数据。'); return; }
     initFlow();
     initVal();
+    initTech();
   }
 
   function showFatal(html){
@@ -341,14 +421,14 @@
     b.innerHTML='<b>数据不可用：</b>'+html;
   }
 
-  /* ================= 资金流看板 ================= */
+  /* ================= 资金规模看板 ================= */
   const F={ dates:[], series:{}, selected:'合计', selectedLabel:'合计', start:'', end:'' };
 
   function initFlow(){
     const flow=D.flow;
     if(!flow || !flow.detail || !flow.detail.dates.length){
       const b=$('#flowBanner'); b.className='banner err show';
-      b.innerHTML='<b>资金流缓存不可用：</b>没有可用的 etf_daily 资金流数据。请运行 <code>python examples/observation/etf_flow.py</code> 生成缓存后重新导出。';
+      b.innerHTML='<b>资金规模缓存不可用：</b>没有可用的 etf_daily 资金规模数据。请运行 <code>python examples/observation/etf_flow.py</code> 生成缓存后重新导出。';
       return;
     }
     F.dates=flow.detail.dates;
@@ -405,8 +485,7 @@
       renderFlow();
     });
 
-    renderIntervalTable(flow);
-    $('#metaFlow').innerHTML='<span class="dot"></span>资金流 '+flow.meta.data_end;
+    $('#metaFlow').innerHTML='<span class="dot"></span>资金规模 '+flow.meta.data_end;
     renderFlow();
     if(typeof echarts==='undefined'){
       $('#flowChart').className='chart note-only';
@@ -436,91 +515,163 @@
     return F.series[F.selected]||[];
   }
 
+  // 由当日规模序列生成「资金规模 + 较上日变化」图表配置，主图与子图共用。
+  // small=true 时精简高度/留白与坐标轴密度，用于每行两个的子图。
+  function scaleChartOption(dates, scale, change, small){
+    const axisLabel={color:'#6c7d9c',fontSize:small?9:11};
+    const grids=small
+      ? [{left:46,right:14,top:34,height:'52%'},{left:46,right:14,top:'70%',height:'16%'}]
+      : [{left:58,right:58,top:44,height:'52%'},{left:58,right:58,top:'70%',height:'16%'}];
+    return {
+      backgroundColor:'transparent',
+      animationDuration:400,
+      grid:grids,
+      tooltip:{trigger:'axis',axisPointer:{type:'cross'},backgroundColor:'#0f1522',borderColor:'#23304a',
+        textStyle:{color:'#e7eefc',fontSize:12},
+        formatter:p=>{
+          if(!p.length) return '';
+          const d=p[0].axisValue;
+          const sc=p.find(x=>x.seriesName==='资金规模');
+          const ch=p.find(x=>x.seriesName==='较上日变化');
+          let h='<div style="font-family:monospace;margin-bottom:4px">'+d+'</div>';
+          if(sc) h+='资金规模：<b style="color:#4a9eff">'+fmtNum(sc.value)+'</b> 亿元<br>';
+          if(ch) h+='较上日：<b style="color:'+(ch.value>=0?COL.up:COL.down)+'">'+fmtSigned(ch.value)+'</b> 亿元';
+          return h;
+        }},
+      legend:{data:['资金规模','较上日变化'],top:small?4:8,textStyle:{color:'#9fb0cd',fontSize:small?10:12},inactiveColor:'#556'},
+      xAxis:[
+        {type:'category',data:dates,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:axisLabel,splitLine:{show:false}},
+        {type:'category',data:dates,gridIndex:1,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{show:false},splitLine:{show:false}}
+      ],
+      yAxis:[
+        {type:'value',name:small?'':'规模(亿元)',nameTextStyle:{color:'#6c7d9c',fontSize:11},scale:true,
+         axisLabel:{color:'#6c7d9c',fontSize:small?9:11,formatter:v=>(v/1000).toFixed(0)+'k'},splitLine:{lineStyle:{color:'#1c2740'}}},
+        {type:'value',gridIndex:1,name:small?'':'较上日',nameTextStyle:{color:'#6c7d9c',fontSize:11},scale:true,
+         axisLabel:axisLabel,splitLine:{show:false}}
+      ],
+      dataZoom:small
+        ? [{type:'inside',xAxisIndex:[0,1],start:0,end:100}]
+        : [
+            {type:'inside',xAxisIndex:[0,1],start:0,end:100},
+            {type:'slider',xAxisIndex:[0,1],bottom:6,height:20,start:0,end:100,
+             borderColor:'#23304a',fillerColor:'rgba(74,158,255,.12)',handleStyle:{color:'#4a9eff'},
+             textStyle:{color:'#6c7d9c',fontSize:10},dataBackground:{lineStyle:{color:'#3a4a68'},areaStyle:{color:'#1c2740'}}}
+          ],
+      series:[
+        {name:'资金规模',type:'line',data:scale,smooth:true,symbol:'none',lineStyle:{width:small?1.8:2.2,color:COL.accent},
+         areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'rgba(74,158,255,.32)'},{offset:1,color:'rgba(74,158,255,0)'}])}},
+        {name:'较上日变化',type:'bar',xAxisIndex:1,yAxisIndex:1,data:change.map(v=>({value:v,itemStyle:{color:v===null?'#334':(v>=0?COL.up:COL.down),borderRadius:v>=0?[3,3,0,0]:[0,0,3,3]}})),
+         barMaxWidth:small?8:14}
+      ]
+    };
+  }
+
+  // 根据当前日期区间，从序列中截取规模与较上日变化。
+  function sliceScaleChange(key, idx){
+    const raw=F.series[key]||[];
+    const scale=idx.map(i=> raw[i]===undefined||raw[i]===null?null:raw[i]);
+    const change=scale.map((v,i)=> (v===null || i===0 || scale[i-1]===null) ? null : Number((v-scale[i-1]).toFixed(4)));
+    return {scale,change};
+  }
+
   function renderFlow(){
     const idx=sliceIdx();
     const dates=idx.map(i=>F.dates[i]);
-    const raw=currentSeries();
-    const daily=idx.map(i=> raw[i]===undefined?null:raw[i]);
+    const {scale,change}=sliceScaleChange(F.selected,idx);
 
-    // 累计曲线（对可见区间做累加，缺失日保持上一累计值）
-    let acc=0; const cum=daily.map(v=>{ if(v===null) return acc; acc+=v; return Number(acc.toFixed(4)); });
-
-    // 统计卡片
-    const valid=daily.filter(v=>v!==null);
-    const total=valid.reduce((s,v)=>s+v,0);
-    const inDays=valid.filter(v=>v>0).length, outDays=valid.filter(v=>v<0).length;
-    const last=valid.length?valid[valid.length-1]:null;
+    const valid=scale.filter(v=>v!==null);
+    const latest=valid.length?valid[valid.length-1]:null;
+    const first=valid.length?valid[0]:null;
+    const high=valid.length?Math.max(...valid):null;
+    const low=valid.length?Math.min(...valid):null;
+    const changeVal=(latest!==null&&first!==null)?(latest-first):null;
+    const changePct=(changeVal!==null&&first)?(changeVal/first*100):null;
     $('#flowStats').innerHTML=[
-      card('区间累计资金流',fmtSigned(total),'亿元',dirText(total)+' · 共 '+valid.length+' 个交易日',cls(total)),
-      card('最新日资金流',fmtSigned(last),'亿元',dates.length?dates[dates.length-1]:'—',cls(last)),
-      card('净流入 / 流出天数',inDays+' / '+outDays,'天','流入占比 '+(valid.length?(inDays/valid.length*100).toFixed(0):'0')+'%',''),
-      card('当前区间状态',total>0?'回升':(total<0?'回撤':'持平'),'', '基于所选日期区间的净额方向',cls(total)),
+      card('最新交易日资金规模',fmtNum(latest),'亿元',dates.length?dates[dates.length-1]:'—',''),
+      card('区间规模变化',fmtSigned(changeVal),'亿元',(changePct!==null?(changePct>=0?'+':'')+changePct.toFixed(2)+'%':'—'),cls(changeVal)),
+      card('区间最高规模',fmtNum(high),'亿元',dates.length?dates[0]:'—',''),
+      card('区间最低规模',fmtNum(low),'亿元','时点存量 · 共 '+valid.length+' 个交易日',''),
     ].join('');
 
-    $('#chartTitle').textContent='累计资金流与每日变化 · '+F.selectedLabel;
+    $('#chartTitle').textContent='资金规模与较上日变化 · '+F.selectedLabel;
     $('#chartSub').textContent=(dates[0]||'')+' ~ '+(dates[dates.length-1]||'');
-    $('#detailSub').textContent=F.selectedLabel+' · '+dates.length+' 条记录';
 
-    // ECharts
+    // 主图（复用统一配置）
     if(typeof echarts!=='undefined'){
       if(!flowChart) flowChart=echarts.init($('#flowChart'),null,{renderer:'canvas'});
-      flowChart.setOption({
-        backgroundColor:'transparent',
-        animationDuration:400,
-        grid:[{left:58,right:58,top:44,height:'52%'},{left:58,right:58,top:'70%',height:'16%'}],
-        tooltip:{trigger:'axis',axisPointer:{type:'cross'},backgroundColor:'#0f1522',borderColor:'#23304a',
-          textStyle:{color:'#e7eefc',fontSize:12},
-          formatter:p=>{
-            if(!p.length) return '';
-            const d=p[0].axisValue;
-            const cum=p.find(x=>x.seriesName==='累计资金流');
-            const day=p.find(x=>x.seriesName==='每日资金流');
-            let h='<div style="font-family:monospace;margin-bottom:4px">'+d+'</div>';
-            if(cum) h+='累计：<b style="color:#4a9eff">'+fmtSigned(cum.value)+'</b> 亿元<br>';
-            if(day) h+='当日：<b style="color:'+(day.value>=0?COL.up:COL.down)+'">'+fmtSigned(day.value)+'</b> 亿元';
-            return h;
-          }},
-        legend:{data:['累计资金流','每日资金流'],top:8,textStyle:{color:'#9fb0cd'},inactiveColor:'#556'},
-        xAxis:[
-          {type:'category',data:dates,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{color:'#6c7d9c',fontSize:11},splitLine:{show:false}},
-          {type:'category',data:dates,gridIndex:1,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{show:false},splitLine:{show:false}}
-        ],
-        yAxis:[
-          {type:'value',name:'累计(亿元)',nameTextStyle:{color:'#6c7d9c',fontSize:11},scale:true,
-           axisLabel:{color:'#6c7d9c',fontSize:11,formatter:v=>(v/1000).toFixed(0)+'k'},splitLine:{lineStyle:{color:'#1c2740'}}},
-          {type:'value',gridIndex:1,name:'当日',nameTextStyle:{color:'#6c7d9c',fontSize:11},scale:true,
-           axisLabel:{color:'#6c7d9c',fontSize:11},splitLine:{show:false}}
-        ],
-        dataZoom:[
-          {type:'inside',xAxisIndex:[0,1],start:0,end:100},
-          {type:'slider',xAxisIndex:[0,1],bottom:6,height:20,start:0,end:100,
-           borderColor:'#23304a',fillerColor:'rgba(74,158,255,.12)',handleStyle:{color:'#4a9eff'},
-           textStyle:{color:'#6c7d9c',fontSize:10},dataBackground:{lineStyle:{color:'#3a4a68'},areaStyle:{color:'#1c2740'}}}
-        ],
-        series:[
-          {name:'累计资金流',type:'line',data:cum,smooth:true,symbol:'none',lineStyle:{width:2.2,color:COL.accent},
-           areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'rgba(74,158,255,.32)'},{offset:1,color:'rgba(74,158,255,0)'}])}},
-          {name:'每日资金流',type:'bar',xAxisIndex:1,yAxisIndex:1,data:daily.map(v=>({value:v,itemStyle:{color:v===null?'#334':(v>=0?COL.up:COL.down),borderRadius:v>=0?[3,3,0,0]:[0,0,3,3]}})),
-           barMaxWidth:14}
-        ]
-      },true);
+      flowChart.setOption(scaleChartOption(dates,scale,change,false),true);
     }
 
-    renderDetailTable(dates,daily,cum);
+    // 区间汇总（跟随日期筛选，动态计算）移到主图上方
+    renderIntervalTable(idx);
+    // 下方子图：合计→8个分类子合计；单分类→该分类各 ETF
+    renderSubCharts(idx);
+  }
+
+  // 下方子图：合计模式显示8个指数分类子合计；单分类模式显示该分类各 ETF。
+  function renderSubCharts(idx){
+    const grid=$('#subChartGrid');
+    // 释放旧实例，避免切换时重复初始化与内存泄漏。
+    subCharts.forEach(c=>{ try{c.dispose();}catch(e){} }); subCharts=[];
+    if(typeof echarts==='undefined'){ grid.innerHTML=''; return; }
+
+    let items=[];
+    if(F.selected==='合计'){
+      items=(D.flow.categories||[]).map(c=>({title:'资金规模与较上日变化 · '+c+'子合计',key:'@cat:'+c}));
+    } else if(F.selected.startsWith('@cat:')){
+      const cat=F.selectedLabel;
+      const metas=(D.flow.etf_meta||[]).filter(m=>m.category===cat);
+      items=metas.map(m=>({title:'规模与变化 - '+m.name,key:m.name}));
+    }
+    // 未选择单只 ETF 的模式：F.selected 也可能是具体 ETF 名称，此时仍按其所属分类展示同组 ETF。
+    if(F.selected!=='合计' && !F.selected.startsWith('@cat:')){
+      const m=(D.flow.etf_meta||[]).find(x=>x.name===F.selected);
+      const cat=m?m.category:null;
+      items=(D.flow.etf_meta||[]).filter(x=>x.category===cat).map(x=>({title:'规模与变化 - '+x.name,key:x.name}));
+    }
+
+    if(!items.length){ grid.innerHTML=''; return; }
+    const dates=idx.map(i=>F.dates[i]);
+    grid.innerHTML=items.map((it,i)=>
+      '<div class="sub-card"><div class="sub-head"><span class="bar"></span>'+
+      '<span class="t">'+it.title+'</span></div><div class="chart" id="subChart'+i+'"></div></div>'
+    ).join('');
+
+    items.forEach((it,i)=>{
+      const el=document.getElementById('subChart'+i);
+      const chart=echarts.init(el,null,{renderer:'canvas'});
+      const {scale,change}=sliceScaleChange(it.key,idx);
+      chart.setOption(scaleChartOption(dates,scale,change,true),true);
+      subCharts.push(chart);
+    });
   }
 
   function card(label,value,unit,foot,c){
     return '<div class="stat"><div class="label">'+label+'</div><div class="value num '+(c||'')+'">'+value+(unit?'<span class="unit">'+unit+'</span>':'')+'</div><div class="foot">'+foot+'</div></div>';
   }
 
-  // 区间汇总表（后端口径，静态）
+  // 区间汇总表：按当前日期筛选动态计算（合计 + 8 个分类），起止跟随筛选。
   let intervalSort={key:null,dir:-1};
-  function renderIntervalTable(flow){
-    const rows=[...(flow.interval_summary||[])];
+  function renderIntervalTable(idx){
+    const dates=idx.map(i=>F.dates[i]);
+    const start=dates[0]||F.start, end=dates[dates.length-1]||F.end;
+    const keys=[{name:'全部合计',key:'合计'},...(D.flow.categories||[]).map(c=>({name:c,key:'@cat:'+c}))];
+    const rows=keys.map(k=>{
+      const vals=(F.series[k.key]||[]).filter((v,i)=>idx.includes(i)&&v!==null&&v!==undefined);
+      const first=vals.length?vals[0]:null, latest=vals.length?vals[vals.length-1]:null;
+      const change=(first!==null&&latest!==null)?Number((latest-first).toFixed(4)):null;
+      const pct=(change!==null&&first)?Number((change/first*100).toFixed(2)):null;
+      return {
+        '名称':k.name,'区间起点':start,'区间终点':end,'区间交易日数':vals.length,
+        '期初规模（亿元）':first,'最新规模（亿元）':latest,
+        '规模变化（亿元）':change,'变化幅度（%）':pct
+      };
+    });
     const table=$('#intervalTable');
     const cols=[
-      ['名称','名称'],['区间起点','区间起点'],['区间交易日数','区间交易日数'],
-      ['区间累计资金流（亿元）','区间累计资金流（亿元）'],['最新日资金流（亿元）','最新日资金流（亿元）'],['当前状态','当前状态']
+      ['名称','名称'],['区间起点','区间起点'],['区间终点','区间终点'],['交易日数','区间交易日数'],
+      ['期初规模（亿元）','期初规模（亿元）'],['最新规模（亿元）','最新规模（亿元）'],
+      ['规模变化（亿元）','规模变化（亿元）'],['变化幅度（%）','变化幅度（%）']
     ];
     function draw(){
       if(intervalSort.key){
@@ -531,49 +682,29 @@
         });
       }
       let h='<thead><tr>'+cols.map(c=>'<th data-key="'+c[1]+'">'+c[0]+'<span class="arrow"></span></th>').join('')+'</tr></thead><tbody>';
-      rows.forEach((r,i)=>{
-        const total=r['区间累计资金流（亿元）'], latest=r['最新日资金流（亿元）'];
+      rows.forEach(r=>{
+        const change=r['规模变化（亿元）'], pct=r['变化幅度（%）'];
         const isTotal=r['名称']==='全部合计';
         h+='<tr>'+
           '<td>'+(isTotal?'<span style="color:var(--gold)">★ </span>':'')+r['名称']+'</td>'+
           '<td>'+(r['区间起点']||'—')+'</td>'+
+          '<td>'+(r['区间终点']||'—')+'</td>'+
           '<td>'+(r['区间交易日数']??'—')+'</td>'+
-          '<td class="'+cls(total)+'">'+fmtSigned(total)+'</td>'+
-          '<td class="'+cls(latest)+'">'+fmtSigned(latest)+'</td>'+
-          '<td><span class="tag '+cls(total)+'">'+r['当前状态']+'</span></td>'+
+          '<td>'+fmtNum(r['期初规模（亿元）'])+'</td>'+
+          '<td>'+fmtNum(r['最新规模（亿元）'])+'</td>'+
+          '<td class="'+cls(change)+'">'+fmtSigned(change)+'</td>'+
+          '<td class="'+cls(pct)+'">'+(pct===null||pct===undefined?'—':(pct>=0?'+':'')+fmtNum(pct))+'</td>'+
         '</tr>';
       });
       table.innerHTML=h+'</tbody>';
-      $$('th',table).forEach(th=>th.addEventListener('click',()=>{
-        const k=th.dataset.key; intervalSort.dir=(intervalSort.key===k)?-intervalSort.dir:-1; intervalSort.key=k; draw();
-      }));
+      $$('th',table).forEach((th,i)=>{
+        th.addEventListener('click',()=>{
+          const k=cols[i][1]; intervalSort.dir=(intervalSort.key===k)?-intervalSort.dir:-1; intervalSort.key=k; draw();
+        });
+      });
       $$('th .arrow',table).forEach((a,i)=>{a.textContent=cols[i][1]===intervalSort.key?(intervalSort.dir<0?'▼':'▲'):'';});
     }
     draw();
-  }
-
-  let detailSort={key:0,dir:1};
-  function renderDetailTable(dates,daily,cum){
-    const rows=dates.map((d,i)=>({d,flow:daily[i],cum:cum[i]}));
-    if(detailSort.key!==null){
-      rows.sort((a,b)=>{
-        const ka=detailSort.key===0?'d':(detailSort.key===1?'flow':'cum');
-        let x=a[ka],y=b[ka];
-        if(x===null)x=-Infinity; if(y===null)y=-Infinity;
-        if(typeof x==='string') return x.localeCompare(y)*detailSort.dir;
-        return (x-y)*detailSort.dir;
-      });
-    }
-    let h='<thead><tr><th data-k="0">日期<span class="arrow"></span></th><th data-k="1">当日资金流(亿元)<span class="arrow"></span></th><th data-k="2">累计资金流(亿元)<span class="arrow"></span></th><th class="no-sort">方向</th></tr></thead><tbody>';
-    if(!rows.length) h+='<tr class="empty-row"><td colspan="4">所选日期区间内无数据</td></tr>';
-    rows.forEach(r=>{
-      h+='<tr><td>'+r.d+'</td><td class="'+cls(r.flow)+'">'+fmtSigned(r.flow)+'</td><td class="'+cls(r.cum)+'">'+fmtSigned(r.cum)+'</td><td><span class="tag '+cls(r.flow)+'">'+dirText(r.flow)+'</span></td></tr>';
-    });
-    const table=$('#detailTable'); table.innerHTML=h+'</tbody>';
-    $$('th[data-k]',table).forEach(th=>th.addEventListener('click',()=>{
-      const k=parseInt(th.dataset.k); detailSort.dir=(detailSort.key===k)?-detailSort.dir:1; detailSort.key=k; renderDetailTable(dates,daily,cum);
-    }));
-    $$('th .arrow',table).forEach((a,i)=>{a.textContent=[0,1,2][i]===detailSort.key?(detailSort.dir>0?'▲':'▼'):'';});
   }
 
   /* ================= 性价比看板 ================= */
@@ -684,12 +815,391 @@
     $$('th .arrow',table).forEach((a,i)=>{a.textContent=VAL_COLS[i].k===valSort.key?(valSort.dir<0?'▼':'▲'):'';});
   }
 
+  /* ================= 技术分析看板 ================= */
+  const T={ data:null, symbol:'', start:'', end:'',
+    mainSel:['MA20','MA60'],      // 主图下拉多选：叠加在 K 线上
+    subSel:'macd',                // 副图下拉单选：在该区域切换显示
+    regPeriod:25,                 // 回归动量周期，默认 25
+    volInSub:false };             // 保留字段（成交量作为副图下拉选项，无需额外开关）
+  // 主图指标（叠加在 K 线）：MA / EMA / 布林带
+  const MAIN_IND=[
+    {k:'MA5',t:'MA5',color:'#F59E0B'},
+    {k:'MA10',t:'MA10',color:'#f59e0b'},
+    {k:'MA20',t:'MA20',color:'#4a9eff'},
+    {k:'MA60',t:'MA60',color:'#a78bfa'},
+    {k:'EMA5',t:'EMA5',color:'#ec4899'},
+    {k:'EMA10',t:'EMA10',color:'#ec4899'},
+    {k:'EMA20',t:'EMA20',color:'#c084fc'},
+    {k:'EMA60',t:'EMA60',color:'#c084fc'},
+    {k:'boll',t:'布林带',color:'#06B6D4'},
+  ];
+  // 副图指标（在成交额副图区域切换显示）
+  const SUB_IND=[
+    {k:'volume',t:'成交量'},
+    {k:'macd',t:'MACD'},
+    {k:'rsi',t:'RSI'},
+    {k:'cci',t:'CCI'},
+    {k:'atr',t:'ATR'},
+    {k:'regmom',t:'回归动量'},
+  ];
+  const TECH_COL={up:COL.up,down:COL.down};
+
+  function initTech(){
+    const tech=D.technical;
+    if(!tech || !tech.indices || !Object.keys(tech.indices).length){
+      const b=$('#techBanner'); b.className='banner err show';
+      b.innerHTML='<b>技术分析缓存不可用：</b>没有可用的指数行情缓存。请运行 <code>python tech_analysis/generate_data.py</code> 更新后重新导出。';
+      return;
+    }
+    if(tech.meta.errors && tech.meta.errors.length){
+      const b=$('#techBanner'); b.className='banner warn show';
+      b.innerHTML='<b>部分指数缓存异常：</b>'+tech.meta.errors.join('；')+'。';
+    }
+    T.data=tech;
+
+    // 指数下拉
+    const sel=$('#techIndex');
+    Object.values(tech.indices).forEach((it,i)=>{
+      const o=document.createElement('option'); o.value=it.symbol; o.textContent=it.name+'（'+it.symbol+'）';
+      sel.appendChild(o);
+    });
+    T.symbol=sel.value;
+    sel.addEventListener('change',()=>{ T.symbol=sel.value; resetTechRange(); renderTech(); });
+
+    // 主图指标下拉（多选，叠加到 K 线）
+    const mainSel=$('#techMainIndSelect');
+    MAIN_IND.forEach(ind=>{
+      const o=document.createElement('option'); o.value=ind.k; o.textContent=ind.t;
+      if(T.mainSel.indexOf(ind.k)>=0) o.selected=true;
+      mainSel.appendChild(o);
+    });
+    mainSel.addEventListener('change',()=>{
+      T.mainSel=Array.from(mainSel.selectedOptions).map(o=>o.value); renderTech();
+    });
+    // 副图指标下拉（单选，在成交额副图区域切换）
+    const subSel=$('#techSubIndSelect');
+    SUB_IND.forEach(ind=>{
+      const o=document.createElement('option'); o.value=ind.k; o.textContent=ind.t;
+      if(T.subSel===ind.k) o.selected=true;
+      subSel.appendChild(o);
+    });
+    subSel.addEventListener('change',()=>{ T.subSel=subSel.value; renderTech(); });
+    // 回归动量周期切换
+    $('#techRegPeriod').addEventListener('change',e=>{
+      T.regPeriod=parseInt(e.target.value,10); renderTech();
+    });
+
+    // 日期范围
+    $('#techStart').addEventListener('change',onTechDate);
+    $('#techEnd').addEventListener('change',onTechDate);
+    $$('#techQuick button').forEach(b=>b.addEventListener('click',()=>{
+      const dates=T.data.indices[T.symbol].dates;
+      const n=b.dataset.range;
+      if(n==='all'){ T.start=dates[0]; } // 该指数自身最早有效交易日，不统一截断
+      else { T.start=dates[Math.max(0,dates.length-parseInt(n))]; }
+      T.end=dates[dates.length-1];
+      $('#techStart').value=T.start; $('#techEnd').value=T.end;
+      syncTechQuick(); renderTech();
+    }));
+    resetTechRange();
+  }
+
+  // 快捷区间按钮的激活态：与当前起止日期一致时高亮，便于确认所处区间。
+  function syncTechQuick(){
+    const dates=T.data.indices[T.symbol].dates;
+    const last=dates[dates.length-1];
+    $$('#techQuick button').forEach(b=>{
+      const n=b.dataset.range;
+      const s=(n==='all')?dates[0]:dates[Math.max(0,dates.length-parseInt(n))];
+      b.classList.toggle('on', T.start===s && T.end===last);
+    });
+  }
+
+  function resetTechRange(){
+    const dates=T.data.indices[T.symbol].dates;
+    // 默认展示该指数本地缓存的完整历史（起点各自独立），日期控件 min/max 同步为真实覆盖范围。
+    T.start=dates[0];
+    T.end=dates[dates.length-1];
+    $('#techStart').value=T.start; $('#techEnd').value=T.end;
+    $('#techStart').min=dates[0]; $('#techStart').max=T.end;
+    $('#techEnd').min=dates[0]; $('#techEnd').max=T.end;
+    const hint=$('#techRangeHint');
+    if(hint) hint.textContent='缓存覆盖 '+dates[0]+' ~ '+T.end+'（'+dates.length+' 个交易日）';
+    syncTechQuick();
+  }
+  function onTechDate(){
+    const dates=T.data.indices[T.symbol].dates;
+    let s=$('#techStart').value, e=$('#techEnd').value;
+    if(s&&e&&s>e){ if(this.id==='techStart') e=s; else s=e; $('#techStart').value=s; $('#techEnd').value=e; }
+    T.start=s||dates[0]; T.end=e||dates[dates.length-1];
+    syncTechQuick(); renderTech();
+  }
+  function techIdx(){
+    const dates=T.data.indices[T.symbol].dates, out=[];
+    for(let i=0;i<dates.length;i++) if(dates[i]>=T.start&&dates[i]<=T.end) out.push(i);
+    return out;
+  }
+
+  // 回归动量（Regression Momentum）：对数收盘价与交易日序号线性回归。
+  // 年化趋势收益率 = exp(slope*250)-1；R² 为决定系数；综合得分 = 年化 × R²。
+  // 与输入等长返回，前 N-1 个为 null（窗口不足）。纯前端计算，不落库、不联网。
+  function calcRegMomentum(values, N){
+    const out=new Array(values.length).fill(null);
+    for(let end=N-1; end<values.length; end++){
+      const ys=[];
+      let ok=true;
+      for(let j=0;j<N;j++){
+        const v=values[end-N+1+j];
+        if(v===null||v===undefined||!(v>0)){ ok=false; break; }
+        ys.push(Math.log(v));
+      }
+      if(!ok) continue;
+      // x 为交易日序号 0..N-1
+      const xMean=(N-1)/2;
+      const yMean=ys.reduce((s,y)=>s+y,0)/N;
+      let num=0,den=0;
+      for(let j=0;j<N;j++){ const dx=j-xMean; num+=dx*(ys[j]-yMean); den+=dx*dx; }
+      if(den===0) continue;
+      const slope=num/den;
+      let ssRes=0,ssTot=0;
+      for(let j=0;j<N;j++){
+        const pred=yMean+slope*(j-xMean);
+        ssRes+=(ys[j]-pred)*(ys[j]-pred);
+        ssTot+=(ys[j]-yMean)*(ys[j]-yMean);
+      }
+      const r2=ssTot===0?0:(1-ssRes/ssTot);
+      const annual=Math.exp(slope*250)-1;
+      out[end]={annual:annual, r2:r2, score:annual*r2};
+    }
+    return out;
+  }
+
+  // 稳健统计：中位数 + MAD（中位绝对偏差）+ 滚动窗口识别回归动量异常峰值。
+  // 异常点只用于参考线/坐标轴口径，不改动原始得分序列（截断仅作用于显示）。
+  function quantileSorted(arr,p){
+    if(!arr.length) return null;
+    const pos=(arr.length-1)*p, lo=Math.floor(pos), hi=Math.ceil(pos);
+    return arr[lo]+(arr[hi]-arr[lo])*(pos-lo);
+  }
+  function robustScoreBand(scoreSeries){
+    const valid=[];
+    scoreSeries.forEach((v,i)=>{ if(v!==null&&v!==undefined&&isFinite(v)) valid.push({i:i,v:v}); });
+    if(!valid.length) return null;
+    const arr=valid.map(o=>o.v);
+    const sorted=[...arr].sort((a,b)=>a-b);
+    const med=quantileSorted(sorted,0.5);
+    const mad=quantileSorted(sorted.map(v=>Math.abs(v-med)).sort((a,b)=>a-b),0.5);
+    let clean=sorted;
+    if(mad>0 && arr.length>=20){
+      // 滚动中位数与滚动 MAD：窗口约 1/8 样本（21~61）；双条件避免把缓慢趋势误判为异常。
+      const W=Math.min(61,Math.max(21,(Math.floor(arr.length/8)|1)));
+      const half=Math.floor(W/2);
+      const keep=arr.map((v,k)=>{
+        const win=arr.slice(Math.max(0,k-half),Math.min(arr.length,k+half+1));
+        const wm=quantileSorted([...win].sort((a,b)=>a-b),0.5);
+        const wmad=quantileSorted(win.map(x=>Math.abs(x-wm)).sort((a,b)=>a-b),0.5);
+        const scale=wmad>0?wmad:mad;
+        return !(Math.abs(v-wm)>4*1.4826*scale && Math.abs(v-med)>3.5*1.4826*mad);
+      });
+      const kept=arr.filter((v,k)=>keep[k]).sort((a,b)=>a-b);
+      if(kept.length>=10) clean=kept;
+    }
+    // 二次稳健收敛：先用 Tukey 1.5×IQR 去掉温和极值，再用核心样本定分位；
+    // 显示范围取 2×IQR，在清晰展示正常波动与减少截断之间平衡。
+    const q25=quantileSorted(clean,0.25), q75=quantileSorted(clean,0.75);
+    const fence=q75-q25;
+    const refined=arr.filter(v=>v>=q25-1.5*fence&&v<=q75+1.5*fence).sort((a,b)=>a-b);
+    const base=refined.length>=10?refined:clean;
+    const p25=quantileSorted(base,0.25), p75=quantileSorted(base,0.75);
+    const iqr=p75-p25;
+    // 围栏取整到 3 位，避免 ECharts 把浮点精度原样显示为刻度标签。
+    const lo=Math.floor((p25-2*iqr)*1000)/1000, hi=Math.ceil((p75+2*iqr)*1000)/1000;
+    const clipped=valid.filter(o=>o.v<lo||o.v>hi).map(o=>o.i);
+    return {p25:p25,p75:p75,lo:lo,hi:hi,clipped:clipped,cleanCount:base.length,total:valid.length};
+  }
+
+  function renderTech(){
+    if(!T.data || !T.symbol) return;
+    const item=T.data.indices[T.symbol];
+    if(!item){ return; }
+    const idx=techIdx();
+    const dates=idx.map(i=>item.dates[i]);
+    const S=item.series;
+    const pick=k=>idx.map(i=>S[k]&&S[k][i]!==undefined?S[k][i]:null);
+
+    const close=pick('Close'), prev=pick('Open');
+    const valid=close.filter(v=>v!==null&&v!==undefined);
+    const latest=valid.length?valid[valid.length-1]:null;
+    const firstOpen=prev.find(v=>v!==null);
+    const chg=(latest!==null&&firstOpen)?(latest/firstOpen-1)*100:null;
+
+    // 回归动量序列（基于当前日期区间内的收盘价）
+    const reg=calcRegMomentum(close, T.regPeriod);
+    const regLast=[...reg].reverse().find(v=>v!==null)||null;
+    // 稳健参考线/显示范围：异常峰值不参与统计，但原始得分序列保持不变。
+    const band=(T.subSel==='regmom')?robustScoreBand(reg.map(v=>v?v.score:null)):null;
+
+    // 统计卡：前两张固定；后两张随副图选择联动（回归动量时展示年化/R²/得分）。
+    const cards=[
+      statCard('最新收盘',fmtNum(latest,'2'),'点',dates.length?dates[dates.length-1]:'—',''),
+      statCard('区间涨跌',(chg!==null&&chg>=0?'+':'')+fmtNum(chg,'2'),'%','相对区间首日开盘',cls(chg)),
+    ];
+    if(T.subSel==='regmom'){
+      cards.push(statCard('年化趋势收益率',(regLast?(regLast.annual>=0?'+':'')+fmtNum(regLast.annual*100):'—'),'%',T.regPeriod+' 日窗口',regLast?cls(regLast.annual):''));
+      cards.push(statCard('综合得分',regLast?fmtSigned(regLast.score,3):'—','',regLast?('R² '+fmtNum(regLast.r2,3)):'窗口不足',regLast?cls(regLast.score):''));
+    } else {
+      const rsi=pick('RSI14').filter(v=>v!==null);
+      const macdHist=pick('macd').filter(v=>v!==null);
+      cards.push(statCard('RSI(14)',fmtNum(rsi.length?rsi[rsi.length-1]:null),'',rsi.length?(rsi[rsi.length-1]>=70?'超买':(rsi[rsi.length-1]<=30?'超卖':'中性')):'—',''));
+      cards.push(statCard('MACD 柱',fmtSigned(macdHist.length?macdHist[macdHist.length-1]:null),'',macdHist.length?(macdHist[macdHist.length-1]>=0?'红柱':'绿柱'):'—',macdHist.length?cls(macdHist[macdHist.length-1]):''));
+    }
+    $('#techStats').innerHTML=cards.join('');
+
+    $('#techKlineTitle').textContent=item.name+'（'+item.symbol+'）K 线走势';
+    $('#techKlineSub').textContent=(dates[0]||'')+' ~ '+(dates[dates.length-1]||'')+' · '+dates.length+' 个交易日';
+
+    const subDef=SUB_IND.find(x=>x.k===T.subSel)||SUB_IND[0];
+    $('#techRegWrap').style.display=(T.subSel==='regmom')?'flex':'none';
+    $('#techSubMeta').textContent='副图：'+subDef.t+(T.subSel==='regmom'?'（'+T.regPeriod+' 日）':'')+
+      ((T.subSel==='regmom'&&regLast)?(' · 年化 '+fmtNum(regLast.annual*100)+'% · R² '+fmtNum(regLast.r2,3)+' · 得分 '+fmtNum(regLast.score,3)):'')+
+      ((T.subSel==='regmom'&&band&&band.clipped.length)?(' · 另有 '+band.clipped.length+' 个峰值超出显示范围（已截断，原始得分保留）'):'');
+
+    if(typeof echarts==='undefined') return;
+
+    // 主图 series：K线 + 下拉选中的 MA/EMA/布林带
+    const ohlc=idx.map(i=>[S.Open[i],S.Close[i],S.Low[i],S.High[i]]);
+    const series=[
+      {type:'candlestick',name:'K线',data:ohlc,xAxisIndex:0,yAxisIndex:0,
+        itemStyle:{color:TECH_COL.up,color0:TECH_COL.down,borderColor:TECH_COL.up,borderColor0:TECH_COL.down}},
+    ];
+    const colorOf=k=>{ const d=MAIN_IND.find(x=>x.k===k); return d?d.color:'#4a9eff'; };
+    T.mainSel.forEach(k=>{
+      if(k==='boll'){
+        [['boll_upper','布林上轨','#98A2B3'],['boll_mid','布林中轨','#06B6D4'],['boll_lower','布林下轨','#98A2B3']].forEach(([f,n,c])=>{
+          series.push({type:'line',name:n,data:pick(f),xAxisIndex:0,yAxisIndex:0,symbol:'none',smooth:true,lineStyle:{width:1.1,color:c}});
+        });
+      } else {
+        series.push({type:'line',name:k,data:pick(k),xAxisIndex:0,yAxisIndex:0,symbol:'none',smooth:true,lineStyle:{width:1.4,color:colorOf(k)}});
+      }
+    });
+    // 副图 series：紧贴主图下方，与主图共享同一 x 轴索引组
+    const sub=subIndicatorOption(T.subSel,S,idx,pick,reg,band);
+    sub.series.forEach(s=>{ s.xAxisIndex=1; s.yAxisIndex=1; series.push(s); });
+
+    // 单一图表：两个 grid 共享时间轴，dataZoom 同时作用于两个 xAxis，axisPointer.link 同步悬停。
+    if(!techChart) techChart=echarts.init($('#techChart'),null,{renderer:'canvas'});
+    techChart.setOption({
+      backgroundColor:'transparent',animationDuration:300,
+      grid:[
+        {left:56,right:18,top:44,height:'56%'},   // 主图
+        {left:56,right:18,top:'70%',height:'16%'}  // 副图，紧贴主图下方
+      ],
+      tooltip:{trigger:'axis',axisPointer:{type:'cross',link:[{xAxisIndex:'all'}]},
+        backgroundColor:'#0f1522',borderColor:'#23304a',textStyle:{color:'#e7eefc',fontSize:12},
+        formatter:p=>{
+          if(!p.length) return '';
+          const d=p[0].axisValue;
+          let h='<div style="font-family:monospace;margin-bottom:4px">'+d+'</div>';
+          const cand=p.find(x=>x.seriesType==='candlestick');
+          if(cand){
+            let v=cand.data; if(v && !Array.isArray(v)) v=v.value;
+            if(Array.isArray(v)) h+='开：<b>'+fmtNum(v[0])+'</b> 高：<b>'+fmtNum(v[3])+'</b><br>低：<b>'+fmtNum(v[2])+'</b> 收：<b>'+fmtNum(v[1])+'</b>';
+          }
+          p.filter(x=>x.seriesType==='line'&&x.value!==null&&x.value!==undefined).forEach(x=>{
+            h+='<br>'+x.seriesName+'：<b style="color:'+x.color+'">'+(T.mainSel.indexOf(x.seriesName)>=0||x.seriesName.startsWith('布林')?fmtNum(x.value):fmtNum(x.value,3))+'</b>';
+          });
+          if(T.subSel==='regmom'&&p.length){
+            const rv=reg[p[0].dataIndex];
+            if(rv) h+='<br>年化 '+fmtNum(rv.annual*100)+'% · R² '+fmtNum(rv.r2,3)+' · 得分 '+fmtNum(rv.score,3)+
+              ((band&&band.clipped.indexOf(p[0].dataIndex)>=0)?' <span style="color:#ff4d5e">⚠ 超出显示范围</span>':'');
+          }
+          return h;
+        }},
+      legend:{data:series.filter(s=>s.name).map(s=>s.name),top:4,textStyle:{color:'#9fb0cd',fontSize:10},inactiveColor:'#556'},
+      axisPointer:{link:[{xAxisIndex:'all'}]},
+      xAxis:[
+        {type:'category',data:dates,gridIndex:0,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{show:false},splitLine:{show:false}},
+        {type:'category',data:dates,gridIndex:1,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{color:'#6c7d9c',fontSize:10},splitLine:{show:false}}
+      ],
+      yAxis:[
+        {scale:true,gridIndex:0,axisLabel:{color:'#6c7d9c',fontSize:10},splitLine:{lineStyle:{color:'#1c2740'}}},
+        Object.assign({scale:true,gridIndex:1,axisLabel:{color:'#6c7d9c',fontSize:9},splitLine:{lineStyle:{color:'#1c2740'}}},sub.yAxis||{})
+      ],
+      dataZoom:[
+        {type:'inside',xAxisIndex:[0,1],start:0,end:100},
+        {type:'slider',xAxisIndex:[0,1],bottom:6,height:20,start:0,end:100,
+         borderColor:'#23304a',fillerColor:'rgba(74,158,255,.12)',handleStyle:{color:'#4a9eff'},
+         textStyle:{color:'#6c7d9c',fontSize:10},dataBackground:{lineStyle:{color:'#3a4a68'},areaStyle:{color:'#1c2740'}}}
+      ],
+      series:series
+    },true);
+  }
+
+  function statCard(label,value,unit,foot,c){
+    return '<div class="stat"><div class="label">'+label+'</div><div class="value num '+(c||'')+'">'+value+(unit?'<span class="unit">'+unit+'</span>':'')+'</div><div class="foot">'+foot+'</div></div>';
+  }
+
+  // 副图配置：根据下拉选择生成 { series, yAxis }，并入统一图表
+  function subIndicatorOption(key,S,idx,pick,reg,band){
+    let series=[], yName='', markLines=[];
+    if(key==='volume'){
+      series=[{name:'成交量',type:'bar',barMaxWidth:10,
+        data:idx.map(i=>({value:S.Volume[i],itemStyle:{color:S.Close[i]>=S.Open[i]?TECH_COL.up:TECH_COL.down}}))}];
+    } else if(key==='macd'){
+      series=[
+        {name:'DIF',type:'line',data:pick('dif'),symbol:'none',lineStyle:{width:1.3,color:'#4a9eff'}},
+        {name:'DEA',type:'line',data:pick('dea'),symbol:'none',lineStyle:{width:1.3,color:'#F59E0B'}},
+        {name:'MACD',type:'bar',barMaxWidth:8,data:idx.map(i=>({value:S.macd[i],itemStyle:{color:S.macd[i]>=0?TECH_COL.up:TECH_COL.down}}))},
+      ];
+    } else if(key==='rsi'){
+      series=[{name:'RSI14',type:'line',data:pick('RSI14'),symbol:'none',lineStyle:{width:1.5,color:'#a78bfa'}}]; yName='RSI'; markLines=[70,30];
+    } else if(key==='cci'){
+      series=[{name:'CCI60',type:'line',data:pick('CCI60'),symbol:'none',lineStyle:{width:1.5,color:'#0891B2'}}]; yName='CCI'; markLines=[100,0,-100];
+    } else if(key==='atr'){
+      series=[{name:'ATR14',type:'line',data:pick('ATR14'),symbol:'none',lineStyle:{width:1.5,color:'#f0a93b'}}]; yName='ATR';
+    } else if(key==='regmom'){
+      series=[{name:'综合得分',type:'line',data:reg.map(v=>v?v.score:null),symbol:'none',smooth:true,clip:true,
+        lineStyle:{width:1.8,color:'#4a9eff'},areaStyle:{color:'rgba(74,158,255,.12)'}}]; yName='得分';
+      // 唯一水平参考线：回归动量得分 0 轴，贯穿整个副图。
+      series[0].markLine={silent:true,symbol:'none',
+        lineStyle:{color:'#6c7d9c',type:'dashed',width:1,opacity:0.85},
+        label:{show:true,formatter:'0轴',color:'#9fb0cd',fontSize:9,position:'insideEndTop'},
+        data:[{yAxis:0}]};
+      if(band){
+        // 截断峰值标记：在显示区顶部标出最高原始得分，原始数据不删除。
+        let top=null;
+        band.clipped.forEach(i=>{
+          const v=reg[i]&&reg[i].score;
+          if(v!==null&&v!==undefined&&isFinite(v)&&(!top||v>top.v)) top={i:i,v:v};
+        });
+        if(top) series[0].markPoint={silent:true,symbol:'triangle',symbolRotate:180,symbolSize:11,
+          itemStyle:{color:COL.up},
+          label:{show:true,position:'top',formatter:'峰值 '+fmtNum(top.v,2)+' ↑',color:COL.up,fontSize:9},
+          data:[{coord:[top.i,band.hi-(band.hi-band.lo)*0.03]}]};
+      }
+    }
+    if(markLines.length && series.length){
+      series[0].markLine={silent:true,symbol:'none',lineStyle:{color:'#3a4a68',type:'dashed',width:1},
+        label:{color:'#6c7d9c',fontSize:9},data:markLines.map(v=>({yAxis:v}))};
+    }
+    const yAxisOpt={};
+    if(yName) yAxisOpt.name=yName;
+    // 回归动量用稳健围栏限制纵轴，正常波动不再被极端峰值压扁。
+    if(key==='regmom'&&band&&isFinite(band.lo)&&isFinite(band.hi)&&band.hi>band.lo){
+      yAxisOpt.min=band.lo; yAxisOpt.max=band.hi;
+    }
+    return { series:series, yAxis:yAxisOpt };
+  }
+
   /* ---------- 延迟启动，确保 echarts 脚本就绪 ---------- */
   window.addEventListener('DOMContentLoaded',()=>setTimeout(()=>{
     boot();
-    // 支持深链接：#valuation / #flow 直接定位到对应模块
-    if(location.hash==='#valuation'||location.hash==='#val'){
-      const t=$('.nav button[data-tab="valuation"]'); if(t) t.click();
+    // 支持深链接：#valuation / #flow / #technical 直接定位到对应模块
+    const hash=location.hash;
+    if(hash==='#valuation'||hash==='#val'){ const t=$('.nav button[data-tab="valuation"]'); if(t) t.click(); }
+    else if(hash==='#technical'||hash==='#tech'){
+      // 延后，避免与 boot 初始化重叠导致软件渲染下的重复绘制。
+      setTimeout(()=>{ const t=$('.nav button[data-tab="technical"]'); if(t) t.click(); },350);
     }
   },0));
 })();

@@ -186,8 +186,8 @@ def test_new_etf_creates_own_cache_without_touching_original(tmp_path):
     new_path = tmp_path / "etf_daily" / "515380.pkl"
     assert new_path.exists()
     assert len(result) == 2
-    assert result.loc["2026-12-04", "Flow"] == pytest.approx(
-        (210.0 - 200.0) * 1.1 / 1e8
+    assert result.loc["2026-12-04", "Scale"] == pytest.approx(
+        210.0 * 1.1 / 1e8
     )
 
     # 原有 ETF 缓存字节与修改时间均未变化
@@ -209,8 +209,8 @@ def test_existing_cache_is_extended_not_rebuilt(tmp_path):
     result = _update_flow_cache("515380", second, cache_dir=tmp_path)
 
     assert list(result.index) == ["2026-12-03", "2026-12-04", "2026-12-07"]
-    assert result.loc["2026-12-07", "Flow"] == pytest.approx(
-        (120.0 - 110.0) * 4.2 / 1e8
+    assert result.loc["2026-12-07", "Scale"] == pytest.approx(
+        120.0 * 4.2 / 1e8
     )
 
 
@@ -249,5 +249,5 @@ def test_missing_share_keeps_flow_nan_for_new_etf(tmp_path):
 
     result = _update_flow_cache("159925", frame, cache_dir=tmp_path)
 
-    assert pd.isna(result.loc["2026-12-04", "Flow"])
-    assert not (result["Flow"] == 0).any()
+    assert pd.isna(result.loc["2026-12-04", "Scale"])
+    assert not (result["Scale"] == 0).any()

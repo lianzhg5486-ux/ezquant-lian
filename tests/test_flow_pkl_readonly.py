@@ -24,21 +24,21 @@ NEW_CODES = [
 ]
 
 
-def _frame(dates, flow=1.0):
+def _frame(dates, scale=1.0):
     return pd.DataFrame(
         {
             "Share": [100.0] * len(dates),
             "NAV": [4.0] * len(dates),
-            "Flow": [flow] * len(dates),
+            "Scale": [scale] * len(dates),
         },
         index=pd.to_datetime(dates),
     )
 
 
-def _write_pkl(cache_dir, code, dates, flow=1.0):
+def _write_pkl(cache_dir, code, dates, scale=1.0):
     directory = Path(cache_dir) / "etf_daily"
     directory.mkdir(parents=True, exist_ok=True)
-    _frame(dates, flow).to_pickle(directory / f"{code}.pkl")
+    _frame(dates, scale).to_pickle(directory / f"{code}.pkl")
 
 
 # ============================================================
@@ -126,8 +126,8 @@ def test_merge_aligns_by_date_without_zero_fill(tmp_path):
 
 def test_category_follows_pool_dynamically(tmp_path):
     dates = ["2026-12-01"]
-    _write_pkl(tmp_path, "510300", dates, flow=1.0)
-    _write_pkl(tmp_path, "515380", dates, flow=2.0)
+    _write_pkl(tmp_path, "510300", dates, scale=1.0)
+    _write_pkl(tmp_path, "515380", dates, scale=2.0)
 
     detail, _ = load_flow_board_pkl(
         etf_pool={"300ETF": "510300", "沪深300-515380": "515380"},
@@ -175,8 +175,8 @@ def test_bak_is_never_loaded(tmp_path):
 def test_bak_does_not_cause_duplicate_or_wrong_data(tmp_path):
     directory = tmp_path / "etf_daily"
     directory.mkdir(parents=True)
-    _frame(["2026-12-01"], flow=1.0).to_pickle(directory / "515380.pkl")
-    _frame(["2026-12-01"], flow=99.0).to_pickle(directory / "515380.pkl.bak")
+    _frame(["2026-12-01"], scale=1.0).to_pickle(directory / "515380.pkl")
+    _frame(["2026-12-01"], scale=99.0).to_pickle(directory / "515380.pkl.bak")
 
     detail, _ = load_flow_board_pkl(
         etf_pool={"沪深300-515380": "515380"}, cache_dir=tmp_path

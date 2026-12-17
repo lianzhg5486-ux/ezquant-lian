@@ -1,5 +1,5 @@
 
-"""宽基 ETF 资金流交互看板
+"""宽基 ETF 资金规模监控交互看板
 
 运行：
     streamlit run examples/observation/fundflow_dashboard.py
@@ -26,9 +26,6 @@ from ezquant.fundflow import (
     FlowCacheError,
     flow_coverage,
     load_flow_dashboard_data,
-    recent_flow_window,
-    sort_interval_summary,
-    summarize_recent_flow,
 )
 
 from ezquant.index_valuation_GPT import (
@@ -66,11 +63,11 @@ from ezquant.macrodata import (
 # ============================================================
 
 OUTPUT = ROOT / "output"
-# 资金流看板唯一数据源：output/fundflow_cache/etf_daily/{code}.pkl
+# 资金规模看板唯一数据源：output/fundflow_cache/etf_daily/{code}.pkl（含 Scale 列）
 FLOW_CACHE_DIR = DEFAULT_CACHE_DIR
 
 st.set_page_config(
-    page_title="宽基 ETF 资金流看板",
+    page_title="宽基 ETF 资金规模监控看板",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -336,7 +333,7 @@ def load_local_flow():
     except FlowCacheError as exc:
         return None, None, None, str(exc)
     except Exception as exc:
-        return None, None, None, f"读取本地资金流缓存失败：{exc}"
+        return None, None, None, f"读取本地资金规模缓存失败：{exc}"
 
     if detail.empty or category.empty:
         return None, None, status, "本地 etf_daily 缓存没有可展示的数据。"
@@ -361,43 +358,46 @@ def filter_date(df, date_range):
 
 
 def format_yuan(value):
-    return f"{value:,.2f} 亿元"
+    return f"{value:,.2f} 亿元" if pd.notna(value) else "—"
 
 
-def get_recent_flow_summary(series):
-    """Summarize the current cumulative-flow swing."""
-    window = recent_flow_window(series)
-    if window.empty:
+def get_scale_summary(series):
+    """资金规模是时点存量：统计区间初/末规模、变化额、区间高低。"""
+    clean = pd.to_numeric(series, errors="coerce").dropna().sort_index()
+    if clean.empty:
         return None
 
+    first = float(clean.iloc[0])
+    latest = float(clean.iloc[-1])
+    change = latest - first
+    change_pct = (change / first * 100) if first != 0 else float("nan")
+
     return {
-        "window": window,
-        "start_date": window.index[0],
-        "end_date": window.index[-1],
-        "total": float(window.sum()),
-        "latest": float(window.iloc[-1]),
-        "inflow_days": int((window > 0).sum()),
-        "outflow_days": int((window < 0).sum()),
+        "start_date": clean.index[0],
+        "end_date": clean.index[-1],
+        "first": first,
+        "latest": latest,
+        "change": change,
+        "change_pct": change_pct,
+        "high": float(clean.max()),
+        "high_date": clean.idxmax(),
+        "low": float(clean.min()),
+        "low_date": clean.idxmin(),
+        "days": int(len(clean)),
     }
 
 
-def format_flow_summary(summary, include_latest=True, include_days=True):
+def format_scale_summary(summary, include_change=True):
     if summary is None:
-        return "暂无有效资金流数据"
-
+        return "暂无有效资金规模数据"
     parts = [
-        f"[{summary['start_date']:%Y.%m.%d}]净流入："
-        f"{format_yuan(summary['total'])}"
+        f"[{summary['start_date']:%Y.%m.%d}]期初：{format_yuan(summary['first'])}",
+        f"最新：{format_yuan(summary['latest'])}",
     ]
-    if include_latest:
-        parts.append(f"最新资金流：{format_yuan(summary['latest'])}")
-    if include_days:
-        parts.extend(
-            [
-                f"净流入：{summary['inflow_days']} 天",
-                f"净流出：{summary['outflow_days']} 天",
-            ]
-        )
+    if include_change:
+        pct = summary["change_pct"]
+        pct_text = f"{pct:+.2f}%" if pd.notna(pct) else "—"
+        parts.append(f"区间变化：{format_yuan(summary['change'])}（{pct_text}）")
     return " · ".join(parts)
 
 
@@ -407,8 +407,8 @@ def format_board_number(value, suffix=""):
     return f"{float(value):,.2f}{suffix}"
 
 
-def flow_value_color(value):
-    """资金流着色：净流入红、净流出绿。"""
+def scale_change_color(value):
+    """规模变化着色：规模增加红、减少绿（沿用 A 股涨红跌绿习惯）。"""
     if pd.isna(value):
         return ""
     if value > 0:
@@ -418,46 +418,85 @@ def flow_value_color(value):
     return ""
 
 
-def render_interval_summary_table(
+SCALE_SUMMARY_COLUMNS = [
+    "名称", "区间起点", "区间交易日数", "期初规模（亿元）",
+    "最新规模（亿元）", "规模变化（亿元）", "变化幅度（%）",
+    "区间最高（亿元）", "区间最低（亿元）",
+]
+
+
+def summarize_scale_board(board):
+    """按列生成各 ETF/分类的资金规模区间汇总表。"""
+    rows = []
+    for name in board.columns:
+        s = get_scale_summary(board[name])
+        if s is None:
+            continue
+        rows.append({
+            "名称": name,
+            "区间起点": s["start_date"],
+            "区间交易日数": s["days"],
+            "期初规模（亿元）": s["first"],
+            "最新规模（亿元）": s["latest"],
+            "规模变化（亿元）": s["change"],
+            "变化幅度（%）": s["change_pct"],
+            "区间最高（亿元）": s["high"],
+            "区间最低（亿元）": s["low"],
+        })
+    if not rows:
+        return pd.DataFrame(columns=SCALE_SUMMARY_COLUMNS)
+    return pd.DataFrame(rows, columns=SCALE_SUMMARY_COLUMNS)
+
+
+def render_scale_summary_table(
     board,
-    title="区间累计资金流一览",
-    sort_by_flow=False,
+    title="区间资金规模一览",
+    sort_by_scale=False,
     pinned=(),
 ):
-    """在资金流页面顶部渲染各序列当前区间的累计资金流表格。"""
-    summary = summarize_recent_flow(board)
+    """在资金规模页面顶部渲染各序列的规模区间汇总表。"""
+    summary = summarize_scale_board(board)
     if summary.empty:
         return
 
-    if sort_by_flow:
-        summary = sort_interval_summary(summary, pinned=pinned)
+    if sort_by_scale:
+        pinned_rows = [
+            name for name in pinned if name in set(summary["名称"])
+        ]
+        rest = summary.loc[~summary["名称"].isin(pinned_rows)].sort_values(
+            "最新规模（亿元）", ascending=False, kind="stable"
+        )
+        top = (
+            summary.loc[summary["名称"].isin(pinned_rows)]
+            .set_index("名称").loc[pinned_rows].reset_index()
+        )
+        summary = pd.concat([top, rest], ignore_index=True)[SCALE_SUMMARY_COLUMNS]
 
     st.subheader(title)
     st.caption(
-        "区间口径：自累计资金流曲线最近的高点（回撤）或最低点（回升）"
-        "起到最新交易日止；正值表示区间净流入，负值表示区间净流出。"
+        "资金规模为每日时点存量（单位净值 × 基金份额 ÷ 1e8），不是资金流，也不是累计资金流。"
+        "规模变化为区间最新规模减期初规模，正值表示规模增加（红），负值表示规模下降（绿）。"
     )
 
     display = summary.set_index("名称")
-    display["区间起点"] = pd.to_datetime(
-        display["区间起点"], errors="coerce"
-    )
+    display["区间起点"] = pd.to_datetime(display["区间起点"], errors="coerce")
 
     st.dataframe(
         display.style.format(
             {
                 "区间起点": "{:%Y-%m-%d}",
                 "区间交易日数": "{:d}",
-                "区间累计资金流（亿元）": "{:,.2f}",
-                "最新日资金流（亿元）": "{:,.2f}",
+                "期初规模（亿元）": "{:,.2f}",
+                "最新规模（亿元）": "{:,.2f}",
+                "规模变化（亿元）": "{:+,.2f}",
+                "变化幅度（%）": "{:+,.2f}",
+                "区间最高（亿元）": "{:,.2f}",
+                "区间最低（亿元）": "{:,.2f}",
             },
             na_rep="—",
         ).map(
-            flow_value_color,
-            subset=[
-                "区间累计资金流（亿元）",
-                "最新日资金流（亿元）",
-            ],
+            scale_change_color,
+            subset=["规模变化（亿元）", "变化幅度（%）"],
         ),
         use_container_width=True,
     )
@@ -1275,14 +1314,14 @@ def build_jiucaishuo_dashboard_html(board):
 
 
 # ============================================================
-# 资金流图表
+# 资金规模图表
 # ============================================================
 
 def make_flow_figure(series, height=360, show_legend=False):
     """
-    资金流走势图：
-    上方：累计资金流曲线
-    下方：每日资金流柱状图
+    资金规模走势图（时点存量）：
+    上方：每日资金规模曲线
+    下方：较上一交易日规模变化柱状图（增加红、减少绿）
     """
 
     series = pd.to_numeric(series, errors="coerce").dropna()
@@ -1295,8 +1334,8 @@ def make_flow_figure(series, height=360, show_legend=False):
         vertical_spacing=0.09,
         row_heights=[0.62, 0.38],
         subplot_titles=(
-            "累计资金流（亿元）",
-            "每日资金流（亿元）",
+            "资金规模（亿元，时点存量）",
+            "较上一交易日规模变化（亿元）",
         ),
     )
 
@@ -1320,25 +1359,25 @@ def make_flow_figure(series, height=360, show_legend=False):
         )
         return fig
 
-    cumulative = series.cumsum()
-
     # --------------------------------------------------------
-    # 累计资金流：加粗蓝色曲线，不使用填充，避免遮挡。
+    # 资金规模：加粗蓝色曲线 + 淡填充，展示每日时点存量。
     # --------------------------------------------------------
 
     fig.add_trace(
         go.Scatter(
-            x=cumulative.index,
-            y=cumulative.values,
+            x=series.index,
+            y=series.values,
             mode="lines",
-            name="累计资金流",
+            name="资金规模",
             line=dict(
                 color=COLOR_CUMULATIVE,
                 width=2.8,
             ),
+            fill="tozeroy",
+            fillcolor="rgba(37,99,235,0.10)",
             hovertemplate=(
                 "%{x|%Y-%m-%d}"
-                "<br>累计资金流：%{y:,.2f} 亿元"
+                "<br>资金规模：%{y:,.2f} 亿元"
                 "<extra></extra>"
             ),
         ),
@@ -1347,12 +1386,13 @@ def make_flow_figure(series, height=360, show_legend=False):
     )
 
     # --------------------------------------------------------
-    # 每日资金流：高饱和度红绿柱，完全不透明。
+    # 较上一交易日规模变化：红增绿减的柱状图。
     # --------------------------------------------------------
 
+    daily_change = series.diff()
     bar_colors = [
-        COLOR_INFLOW if value >= 0 else COLOR_OUTFLOW
-        for value in series.values
+        COLOR_INFLOW if value > 0 else (COLOR_OUTFLOW if value < 0 else COLOR_ZERO)
+        for value in daily_change.values
     ]
 
     # 根据实际交易日间隔设置柱宽，避免柱子过细。
@@ -1372,10 +1412,10 @@ def make_flow_figure(series, height=360, show_legend=False):
 
     fig.add_trace(
         go.Bar(
-            x=series.index,
-            y=series.values,
+            x=daily_change.index,
+            y=daily_change.values,
             width=bar_width,
-            name="每日资金流",
+            name="较上日规模变化",
             marker=dict(
                 color=bar_colors,
                 opacity=1,
@@ -1386,7 +1426,7 @@ def make_flow_figure(series, height=360, show_legend=False):
             ),
             hovertemplate=(
                 "%{x|%Y-%m-%d}"
-                "<br>每日资金流：%{y:,.2f} 亿元"
+                "<br>较上日规模变化：%{y:,.2f} 亿元"
                 "<extra></extra>"
             ),
         ),
@@ -1398,14 +1438,7 @@ def make_flow_figure(series, height=360, show_legend=False):
     # 零轴：比普通网格线稍明显。
     # --------------------------------------------------------
 
-    fig.add_hline(
-        y=0,
-        line_width=1.2,
-        line_color=COLOR_ZERO,
-        row=1,
-        col=1,
-    )
-
+    # 规模曲线恒为正，不需要零轴；仅下方「较上日变化」需要零轴。
     fig.add_hline(
         y=0,
         line_width=1.2,
@@ -1523,7 +1556,7 @@ def render_flow_chart(
     summary=None,
     chart_key=None,
 ):
-    """统一渲染资金流走势图。"""
+    """统一渲染资金规模走势图（时点存量 + 较上日变化）。"""
 
     st.markdown(
         f"**{title}**"
@@ -1571,7 +1604,7 @@ st.title("📈 宽基 ETF 研究看板")
 with st.sidebar:
     st.header("📌 页面导航")
     section_options = [
-        "资金流",
+        "资金规模",
         "指数估值",
         "市场环境",
         "性价比看板",
@@ -1615,7 +1648,7 @@ with st.sidebar:
 
 
 # ============================================================
-# 资金流页面
+# 资金规模页面
 # ============================================================
 def render_flow_tab(sidebar_controls):
     with sidebar_controls:
@@ -1644,7 +1677,7 @@ def render_flow_tab(sidebar_controls):
         st.warning(error)
         st.caption(
             "数据采集由独立程序负责：`python examples/observation/etf_flow.py`。"
-            "看板只读取 output/fundflow_cache/etf_daily/*.pkl。"
+            "看板只读取 output/fundflow_cache/etf_daily/*.pkl（已含资金规模 Scale）。"
         )
         return
 
@@ -1726,7 +1759,7 @@ def render_flow_tab(sidebar_controls):
         st.warning("当前日期范围没有可展示的数据。")
         return
 
-    # 覆盖度：份额缺失的 ETF 资金流为 NaN，据此提示不完整，避免误读为完整总额。
+    # 覆盖度：份额或净值缺失的 ETF 资金规模为 NaN，据此提示不完整，避免误读为完整总额。
     coverage = flow_coverage(detail_filtered)
     incomplete = (
         coverage.loc[~coverage["完整"]]
@@ -1767,10 +1800,10 @@ def render_flow_tab(sidebar_controls):
             st.warning("全部合计暂无有效数据。")
             return
 
-        total_summary = get_recent_flow_summary(total_series)
+        total_summary = get_scale_summary(total_series)
 
         # --------------------------------------------------------
-        # 顶部：各指数区间累计资金流
+        # 顶部：各指数区间资金规模
         # --------------------------------------------------------
 
         summary_board = {"全部合计": total_series}
@@ -1781,9 +1814,9 @@ def render_flow_tab(sidebar_controls):
                 if name in category_filtered.columns
             }
         )
-        render_interval_summary_table(
+        render_scale_summary_table(
             pd.DataFrame(summary_board),
-            sort_by_flow=True,
+            sort_by_scale=True,
             pinned=("全部合计",),
         )
 
@@ -1798,24 +1831,26 @@ def render_flow_tab(sidebar_controls):
         metric1, metric2, metric3, metric4 = st.columns(4)
 
         metric1.metric(
-            f"[{total_summary['start_date']:%Y.%m.%d}至今]区间累计资金流",
-            format_yuan(total_summary["total"]),
-        )
-
-        metric2.metric(
-            "最新交易日资金流",
+            "最新交易日资金规模",
             format_yuan(total_summary["latest"]),
             delta=total_summary["end_date"].strftime("%Y-%m-%d"),
         )
 
+        pct = total_summary["change_pct"]
+        metric2.metric(
+            f"[{total_summary['start_date']:%Y.%m.%d}至今]规模变化",
+            format_yuan(total_summary["change"]),
+            delta=f"{pct:+.2f}%" if pd.notna(pct) else None,
+        )
+
         metric3.metric(
-            "净流入交易日",
-            f"{total_summary['inflow_days']} 天",
+            f"区间最高规模（{total_summary['high_date']:%Y-%m-%d}）",
+            format_yuan(total_summary["high"]),
         )
 
         metric4.metric(
-            "净流出交易日",
-            f"{total_summary['outflow_days']} 天",
+            f"区间最低规模（{total_summary['low_date']:%Y-%m-%d}）",
+            format_yuan(total_summary["low"]),
         )
 
         st.divider()
@@ -1825,7 +1860,7 @@ def render_flow_tab(sidebar_controls):
         # --------------------------------------------------------
 
         render_flow_chart(
-            "全部合计 · 资金流走势",
+            "全部合计 · 资金规模走势",
             total_series,
             height=480,
             show_legend=True,
@@ -1837,10 +1872,10 @@ def render_flow_tab(sidebar_controls):
         # 8个指数：两列四行
         # --------------------------------------------------------
 
-        st.subheader("8 大指数 · 资金流走势")
+        st.subheader("8 大指数 · 资金规模走势")
 
         st.caption(
-            "各指数独立展示累计资金流和每日资金流。"
+            "各指数独立展示每日资金规模（时点存量）和较上一交易日规模变化。"
         )
 
         for row_start in range(0, len(INDEX_NAMES), 2):
@@ -1863,13 +1898,13 @@ def render_flow_tab(sidebar_controls):
                     index_series = category_filtered[index_name].dropna()
 
                     render_flow_chart(
-                        f"{index_name} · 资金流走势",
+                        f"{index_name} · 资金规模走势",
                         index_series,
                         height=330,
-                        summary=format_flow_summary(
-                            get_recent_flow_summary(index_series)
+                        summary=format_scale_summary(
+                            get_scale_summary(index_series)
                         ),
-                        chart_key=f"flow_overview_{index_name}",
+                        chart_key=f"scale_overview_{index_name}",
                     )
 
 
@@ -1890,7 +1925,7 @@ def render_flow_tab(sidebar_controls):
             else None
         )
 
-        # 有有效资金流数据的标的；其余为缺失项。
+        # 有有效资金规模数据的标的；其余为缺失项。
         available_names = [
             name for name in etf_names
             if name in detail_filtered.columns
@@ -1904,7 +1939,7 @@ def render_flow_tab(sidebar_controls):
                 reason = (
                     pool_status.loc[name, "原因"]
                     if pool_status is not None and name in pool_status.index
-                    else "无有效资金流数据"
+                    else "无有效资金规模数据"
                 )
                 st.caption(f"· {name}：{reason}")
             return
@@ -1913,57 +1948,65 @@ def render_flow_tab(sidebar_controls):
             axis=1,
             min_count=1,
         ).dropna()
-        group_summary = get_recent_flow_summary(group_total)
+        group_summary = get_scale_summary(group_total)
 
         # --------------------------------------------------------
-        # 顶部：分类内 ETF 区间累计资金流
+        # 顶部：分类内 ETF 区间资金规模
         # --------------------------------------------------------
 
         summary_board = {"分类合计": group_total}
         summary_board.update(
             {name: detail_filtered[name] for name in available_names}
         )
-        render_interval_summary_table(
+        render_scale_summary_table(
             pd.DataFrame(summary_board),
-            title=f"{selected_group} · 区间累计资金流一览",
+            title=f"{selected_group} · 区间资金规模一览",
         )
 
         render_coverage_warning(names=[selected_group])
 
         st.divider()
 
-        st.subheader(f"{selected_group} · ETF 资金流走势")
-        st.caption(format_flow_summary(group_summary))
+        st.subheader(f"{selected_group} · ETF 资金规模走势")
+        st.caption(format_scale_summary(group_summary))
         st.caption(
             f"当前分类包含 {len(available_names)} 只 ETF，"
-            "每只 ETF 独立展示累计资金流和每日资金流。"
+            "每只 ETF 独立展示每日资金规模和较上日规模变化。"
+            "分类合计按日期汇总各 ETF 当日资金规模。"
         )
 
         # 分类统计指标。
         metric1, metric2, metric3, metric4, metric5 = st.columns(5)
 
+        group_pct = group_summary["change_pct"] if group_summary else None
         metric1.metric(
-            (
-                f"[{group_summary['start_date']:%Y.%m.%d}至今]区间累计资金流"
-                if group_summary
-                else "区间累计资金流"
-            ),
-            format_yuan(group_summary["total"]) if group_summary else "—",
-        )
-
-        metric2.metric(
-            "分类最新交易日资金流",
+            "分类最新交易日资金规模",
             format_yuan(group_summary["latest"]) if group_summary else "—",
         )
 
+        metric2.metric(
+            (
+                f"[{group_summary['start_date']:%Y.%m.%d}至今]规模变化"
+                if group_summary else "规模变化"
+            ),
+            format_yuan(group_summary["change"]) if group_summary else "—",
+            delta=f"{group_pct:+.2f}%" if group_pct is not None and pd.notna(group_pct) else None,
+        )
+
         metric3.metric(
-            "净流入交易日",
-            f"{group_summary['inflow_days']} 天" if group_summary else "—",
+            (
+                f"区间最高（{group_summary['high_date']:%Y-%m-%d}）"
+                if group_summary else "区间最高"
+            ),
+            format_yuan(group_summary["high"]) if group_summary else "—",
         )
 
         metric4.metric(
-            "净流出交易日",
-            f"{group_summary['outflow_days']} 天" if group_summary else "—",
+            (
+                f"区间最低（{group_summary['low_date']:%Y-%m-%d}）"
+                if group_summary else "区间最低"
+            ),
+            format_yuan(group_summary["low"]) if group_summary else "—",
         )
 
         metric5.metric(
@@ -1998,17 +2041,16 @@ def render_flow_tab(sidebar_controls):
                         f"{etf_name}（{etf_code}）",
                         etf_series,
                         height=350,
-                        summary=format_flow_summary(
-                            get_recent_flow_summary(etf_series),
-                            include_latest=False,
-                            include_days=False,
+                        summary=format_scale_summary(
+                            get_scale_summary(etf_series),
+                            include_change=False,
                         ),
-                        chart_key=f"flow_group_{selected_group}_{etf_code}",
+                        chart_key=f"scale_group_{selected_group}_{etf_code}",
                     )
 
         if missing_names:
             st.info(
-                f"以下 {len(missing_names)} 只 ETF 暂无有效资金流数据，未绘制曲线："
+                f"以下 {len(missing_names)} 只 ETF 暂无有效资金规模数据，未绘制曲线："
                 + "、".join(missing_names)
                 + "。"
             )
@@ -2046,47 +2088,55 @@ def render_flow_tab(sidebar_controls):
             st.warning(f"{etf_name}（{etf_code}）在当前日期范围内没有数据。")
             return
 
-        etf_summary = get_recent_flow_summary(etf_series)
+        etf_summary = get_scale_summary(etf_series)
 
-        st.subheader(f"{etf_name}（{etf_code}） · 单只 ETF 资金流")
+        st.subheader(f"{etf_name}（{etf_code}） · 单只 ETF 资金规模")
 
-        render_interval_summary_table(
+        render_scale_summary_table(
             pd.DataFrame({selected_label: etf_series}),
-            title="区间累计资金流一览",
+            title="区间资金规模一览",
         )
 
         st.divider()
 
+        etf_pct = etf_summary["change_pct"] if etf_summary else None
         metric1, metric2, metric3, metric4 = st.columns(4)
         metric1.metric(
-            (
-                f"[{etf_summary['start_date']:%Y.%m.%d}至今]区间累计资金流"
-                if etf_summary else "区间累计资金流"
-            ),
-            format_yuan(etf_summary["total"]) if etf_summary else "—",
-        )
-        metric2.metric(
-            "最新交易日资金流",
+            "最新交易日资金规模",
             format_yuan(etf_summary["latest"]) if etf_summary else "—",
         )
+        metric2.metric(
+            (
+                f"[{etf_summary['start_date']:%Y.%m.%d}至今]规模变化"
+                if etf_summary else "规模变化"
+            ),
+            format_yuan(etf_summary["change"]) if etf_summary else "—",
+            delta=f"{etf_pct:+.2f}%" if etf_pct is not None and pd.notna(etf_pct) else None,
+        )
         metric3.metric(
-            "净流入交易日",
-            f"{etf_summary['inflow_days']} 天" if etf_summary else "—",
+            (
+                f"区间最高（{etf_summary['high_date']:%Y-%m-%d}）"
+                if etf_summary else "区间最高"
+            ),
+            format_yuan(etf_summary["high"]) if etf_summary else "—",
         )
         metric4.metric(
-            "净流出交易日",
-            f"{etf_summary['outflow_days']} 天" if etf_summary else "—",
+            (
+                f"区间最低（{etf_summary['low_date']:%Y-%m-%d}）"
+                if etf_summary else "区间最低"
+            ),
+            format_yuan(etf_summary["low"]) if etf_summary else "—",
         )
 
         st.divider()
 
         render_flow_chart(
-            f"{etf_name} · 资金流走势",
+            f"{etf_name} · 资金规模走势",
             etf_series,
             height=460,
             show_legend=True,
-            summary=format_flow_summary(etf_summary),
-            chart_key=f"flow_single_{etf_code}",
+            summary=format_scale_summary(etf_summary),
+            chart_key=f"scale_single_{etf_code}",
         )
 
         st.divider()
@@ -2094,7 +2144,8 @@ def render_flow_tab(sidebar_controls):
         detail_view = pd.DataFrame(
             {
                 "日期": etf_series.index.strftime("%Y-%m-%d"),
-                "每日资金流（亿元）": etf_series.round(4).to_numpy(),
+                "资金规模（亿元）": etf_series.round(4).to_numpy(),
+                "较上日变化（亿元）": etf_series.diff().round(4).to_numpy(),
             }
         ).set_index("日期")
         st.dataframe(
@@ -2111,10 +2162,9 @@ def render_flow_tab(sidebar_controls):
     st.divider()
 
     st.caption(
-        "资金流估算口径：每日资金流 = "
-        "（当日基金份额 − 上一交易日基金份额）"
-        " × 当日单位净值 ÷ 1e8。"
-        "该指标为估算值，不等同于交易所公布的官方净申赎金额。"
+        "资金规模口径：每日资金规模（亿元）= 单位净值 × 基金份额 ÷ 1e8，"
+        "是每日时点存量，不是资金流，也不是累计资金流。"
+        "份额与净值均来自本地缓存，规模由二者逐日本地计算；缺失日期保留 NaN，不补零。"
     )
 def render_valuation_tab():
     st.subheader("八大宽基指数估值")
@@ -2613,7 +2663,7 @@ def render_value_tab():
     )
 
 
-if selected_section == "资金流":
+if selected_section == "资金规模":
     render_flow_tab(flow_sidebar)
 elif selected_section == "指数估值":
     if index_view == "宽基指数估值":

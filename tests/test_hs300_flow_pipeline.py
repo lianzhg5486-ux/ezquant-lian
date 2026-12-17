@@ -81,10 +81,10 @@ def test_new_etfs_use_same_share_nav_and_cache_pipeline(isolated):
         cache_dir=cache_dir,
     )
 
-    # 走的是原有份额 / NAV / 资金流缓存三件套
+    # 走的是原有份额 / NAV / 资金规模缓存三件套
     assert (cache_dir / "etf_daily" / "515380.pkl").exists()
     assert (cache_dir / "nav" / "515380.pkl").exists()
-    assert list(result.columns) == ["Share", "NAV", "Flow"]
+    assert list(result.columns) == ["Share", "NAV", "Scale"]
     assert calls["nav"] == ["515380"]
 
 
@@ -111,7 +111,7 @@ def test_sh_and_sz_new_etfs_both_resolve_market(isolated):
     assert sz.loc["2026-12-01", "Share"] == pytest.approx(2000.0)
 
 
-def test_flow_formula_identical_to_original_etfs(isolated):
+def test_scale_formula_identical_to_original_etfs(isolated):
     cache_dir, _ = isolated
 
     for code in ("510300", "515380"):
@@ -122,10 +122,9 @@ def test_flow_formula_identical_to_original_etfs(isolated):
         )
         share = result["Share"]
         nav = result["NAV"]
-        expected = (share.loc["2026-12-02"] - share.loc["2026-12-01"]) * (
-            nav.loc["2026-12-02"]
-        ) / 1e8
-        assert result.loc["2026-12-02", "Flow"] == pytest.approx(expected)
+        # 资金规模是时点存量：NAV × Share / 1e8。
+        expected = nav.loc["2026-12-02"] * share.loc["2026-12-02"] / 1e8
+        assert result.loc["2026-12-02", "Scale"] == pytest.approx(expected)
 
 
 def test_board_includes_new_etfs_and_category_total(isolated):

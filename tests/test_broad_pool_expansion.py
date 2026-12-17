@@ -191,13 +191,13 @@ def test_each_new_etf_reaches_etf_daily_pkl(pipeline):
             cache_dir=cache_dir,
         )
 
-        assert list(result.columns) == ["Share", "NAV", "Flow"]
+        assert list(result.columns) == ["Share", "NAV", "Scale"]
         assert (cache_dir / "etf_daily" / f"{code}.pkl").exists()
         assert (cache_dir / "nav" / f"{code}.pkl").exists()
-        assert result["Flow"].notna().sum() >= 1
+        assert result["Scale"].notna().sum() >= 1
 
 
-def test_new_etf_flow_uses_same_formula(pipeline):
+def test_new_etf_scale_uses_same_formula(pipeline):
     cache_dir, dates = pipeline
     snapshots = ff.fetch_share_snapshots_sh(dates, cache_dir=cache_dir)
 
@@ -205,12 +205,13 @@ def test_new_etf_flow_uses_same_formula(pipeline):
         "510510", dates[:3], snapshots=snapshots, cache_dir=cache_dir
     )
 
+    # 资金规模是时点存量：NAV × Share / 1e8，不需要前一交易日。
     expected = (
-        (result["Share"].loc[dates[2]] - result["Share"].loc[dates[1]])
-        * result["NAV"].loc[dates[2]]
+        result["NAV"].loc[dates[2]]
+        * result["Share"].loc[dates[2]]
         / 1e8
     )
-    assert result["Flow"].loc[dates[2]] == pytest.approx(expected)
+    assert result["Scale"].loc[dates[2]] == pytest.approx(expected)
 
 
 def test_board_reads_new_etfs_from_pkl(pipeline):

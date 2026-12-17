@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 import sys
 
@@ -18,6 +18,9 @@ OUTPUT_DIR = (
     Path(__file__).resolve().parents[1] / "output" / "index_data_tech_analysis"
 )
 CCI_PERIOD = 60
+# 历史前段探测边界：从尽可能早的日期请求，取数据源实际拥有的最早有效交易日。
+# 仅作为补数探测的下界，不是各指数的展示起点；不伪造早于上市日的数据。
+HISTORY_START = date(1990, 1, 1)
 CACHE_COLUMNS = [*INDEX_COLUMNS, "cci"]
 _SOURCE_COLUMNS = {
     "open": "Open",
@@ -107,8 +110,49 @@ def _missing_dates(
     return sorted(expected - cached_dates)
 
 
-def generate_data(today: date | None = None) -> None:
-    """Create missing index caches and fill dates missing from existing caches."""
+def _prepend_history(symbol: str, cache: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+    """一次性补齐探测边界到缓存起点之前的历史行情。
+
+    自动识别缓存起点：只要缓存起点晚于探测边界就尝试一次区间请求，取回该指数
+    真实拥有的最早有效交易日；绝不逐日请求，也不为数据源不支持的时段伪造数据。
+    返回 (合并后的缓存, 是否有新增)。
+    """
+    cached_dates = {pd.Timestamp(value).date() for value in cache["date"]}
+    first_cached = min(cached_dates)
+    if first_cached <= HISTORY_START:
+        return cache, False
+
+    end = first_cached - timedelta(days=1)
+    try:
+        frame = get_index_daily(symbol, start=HISTORY_START, end=end)
+    except ValueError as exc:
+        # 数据源在该指数上市前没有行情：明确跳过，不伪造。
+        print(f"历史前段跳过 {symbol}（{HISTORY_START} 至 {end}）：{exc}")
+        return cache, False
+
+    if frame is None or frame.empty:
+        print(f"历史前段跳过 {symbol}（{HISTORY_START} 至 {end}）：接口无数据")
+        return cache, False
+
+    history = _as_cache_frame(frame)
+    history = history.loc[history["date"] < first_cached.strftime("%Y-%m-%d")]
+    if history.empty:
+        print(f"历史前段跳过 {symbol}：接口最早数据晚于 {first_cached}")
+        return cache, False
+
+    merged = pd.concat([cache, history], ignore_index=True)
+    merged = merged.sort_values("date").drop_duplicates("date", keep="last")
+    merged = merged.loc[:, INDEX_COLUMNS]
+    print(f"历史前段补齐 {symbol}：新增 {len(history)} 天（{history['date'].iloc[0]} 起）")
+    return merged, True
+
+
+def generate_data(today: date | None = None, backfill_history: bool = False) -> None:
+    """Create missing index caches and fill dates missing from existing caches.
+
+    backfill_history=True 时，自动识别各缓存起点并一次性补齐数据源实际拥有的
+    更早历史（默认关闭，避免日常更新重复请求历史）。
+    """
     today = today or date.today()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -140,6 +184,15 @@ def generate_data(today: date | None = None) -> None:
             _write_cache(path, cache)
             known_dates.update(pd.Timestamp(value).date() for value in cache["date"])
             continue
+
+        # 自动探测并补齐各指数真实历史前段（默认关闭；开启时先于常规增量执行）。
+        if backfill_history:
+            cache, history_added = _prepend_history(symbol, cache)
+            if history_added:
+                known_dates.update(
+                    pd.Timestamp(value).date() for value in cache["date"]
+                )
+                caches_have_cci[symbol] = False  # 合并历史后需要重算 CCI
 
         missing_dates = _missing_dates(cache, known_dates, today)
         if not missing_dates:

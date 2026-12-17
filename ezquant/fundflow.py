@@ -1,9 +1,12 @@
 """
-ETF 资金流看板模块
+ETF 资金规模监控模块
 ==================
-估算口径：
-    每日净流入（亿元） = (当日基金份额 - 上一交易日基金份额)
-                         × 当日原始单位净值 / 1e8
+口径（2026-12 起，由「每日资金流」改造为「每日资金规模」）：
+    每日资金规模（亿元） = 当日单位净值 × 当日基金份额 / 1e8
+
+资金规模是每日时点存量，不是每日资金流，也不是累计资金流。
+缓存中同时保留 Share（份额）和 NAV（单位净值）原始字段，Scale 由二者
+逐日本地计算得到；历史数据一次性迁移时无需重新下载份额或净值。
 
 份额数据：
 - 上交所：fund_etf_scale_sse，按交易日获取全市场快照
@@ -12,9 +15,9 @@ ETF 资金流看板模块
 - 交易日历：fund_etf_hist_sina
 
 历史数据缓存于 output/fundflow_cache。空数据和失败请求不会写入缓存。
-无效净值（0 或负数）统一按缺失值存为 NaN，资金流缺失日期也保持 NaN，
+无效净值（0 或负数）统一按缺失值存为 NaN，资金规模缺失日期也保持 NaN，
 曲线端直接跳过这些日期，避免把空数据画成 0 造成误差。
-############六个模块:ETF池与基础配置\基础工具与缓存\获取基金份额\获取单位净值\计算每只ETF的每日资金流\汇总资金流看板数据
+############六个模块:ETF池与基础配置\基础工具与缓存\获取基金份额\获取单位净值\计算每只ETF的每日资金规模\汇总资金规模看板数据
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -145,9 +148,10 @@ OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output"
 DEFAULT_CACHE_DIR = OUTPUT_DIR / "fundflow_cache" #保存已经获取的历史数据
 FLOW_DETAIL_CSV = OUTPUT_DIR / "宽基ETF_日度资金流.csv"
 FLOW_CATEGORY_CSV = OUTPUT_DIR / "宽基ETF_指数分类日度资金流.csv"
-# 资金流计算公式版本。
-# 修改资金流计算口径时，将版本号加 1，旧缓存会自动重新计算。
-FLOW_CACHE_VERSION = 2
+# 资金规模计算公式版本。
+# 修改计算口径时，将版本号加 1，旧缓存会用已存的 Share/NAV 本地重算，不联网。
+# v3：由「每日资金流 Share.diff()×NAV」改为「每日资金规模 Share×NAV」。
+FLOW_CACHE_VERSION = 3
 
 # 上交所接口采用全局串行节流，避免多线程同时发起请求。
 _SSE_REQUEST_LOCK = threading.Lock()
@@ -270,6 +274,27 @@ def _write_cache(path, value): #保存缓存
 
 def _empty_series(index, name): #生成空数据序列
     return pd.Series(float("nan"), index=index, name=name, dtype=float)
+
+
+def calc_scale(share, nav):
+    """逐日计算 ETF 资金规模（亿元）= 单位净值 × 基金份额 / 1e8。
+
+    资金规模是当日时点存量，只依赖当日的份额与净值，不需要前一交易日数据。
+    份额或净值任一为 NaN（含净值 0/负数）时结果为 NaN，不补零。
+    接受标量或 Series，返回与输入同构的对象。
+    """
+    product = pd.to_numeric(share, errors="coerce") * pd.to_numeric(nav, errors="coerce")
+    # 净值 0/负数不是有效净值，一律按缺失处理。
+    if hasattr(nav, "gt"):
+        valid_nav = pd.to_numeric(nav, errors="coerce") > 0
+        product = product.where(valid_nav)
+    else:
+        try:
+            if float(nav) <= 0:
+                product = float("nan")
+        except (TypeError, ValueError):
+            product = float("nan")
+    return product / 1e8
 
 
 # ============================================================
@@ -1111,18 +1136,19 @@ def _flow_cache_path(code, cache_dir=None):
 
 def _update_flow_cache(code, current, cache_dir=None):
     """
-    将本轮份额、净值数据合并到单只 ETF 的资金流缓存。
+    将本轮份额、净值数据合并到单只 ETF 的资金规模缓存。
 
     缓存字段：
-        Share：基金份额
-        NAV：单位净值
-        Flow：每日资金流（亿元）
+        Share：基金份额（原始数据，保留）
+        NAV：单位净值（原始数据，保留）
+        Scale：每日资金规模（亿元）= NAV × Share / 1e8
 
     更新规则：
-        1. 首次运行：计算全部数据并缓存。
-        2. 新增交易日：只计算新增日期及其后一个交易日。
-        3. 份额或净值发生变化：重新计算受影响日期及其后一个交易日。
-        4. 公式版本变化：重新计算缓存中的全部历史数据。
+        1. 首次运行：用本地份额、净值计算全部 Scale。
+        2. 新增交易日：只计算新增日期的 Scale（规模是时点存量，不依赖前后交易日）。
+        3. 份额或净值发生变化：只重算受影响日期当日的 Scale。
+        4. 公式版本变化 / 旧缓存只有 Flow 列：用已存 Share、NAV 本地全量重算 Scale，
+           不联网、不重新下载历史数据。
     """
     code = _normalize_code(code)
     path = _flow_cache_path(code, cache_dir)
@@ -1139,21 +1165,26 @@ def _update_flow_cache(code, current, cache_dir=None):
     current["NAV"] = pd.to_numeric(
         current["NAV"], errors="coerce"
     )
-    # 净值 0/负数不是有效值，按缺失处理，避免资金流被算成 0。
+    # 净值 0/负数不是有效值，按缺失处理，避免资金规模被算成 0。
     current["NAV"] = current["NAV"].where(current["NAV"] > 0)
     current = current[~current.index.duplicated(keep="last")]
     current = current.sort_index()
 
     cached = _read_cache(path)
 
-    # 检查缓存结构是否完整。
+    # 检查缓存结构：必须同时具备 Share、NAV（原始字段是重算基础）。
+    # Scale 列可能缺失（旧版只有 Flow），由版本迁移逻辑本地补齐。
     valid_cache = (
         isinstance(cached, pd.DataFrame)
-        and {"Share", "NAV", "Flow"}.issubset(cached.columns)
+        and {"Share", "NAV"}.issubset(cached.columns)
     )
 
     if valid_cache:
-        cached = cached[["Share", "NAV", "Flow"]].copy()
+        keep_cols = [
+            c for c in ("Share", "NAV", "Scale", "Flow")
+            if c in cached.columns
+        ]
+        cached = cached[keep_cols].copy()
         cached.index = pd.Index(
             [_date_str(x) for x in cached.index],
             name="Date",
@@ -1169,27 +1200,26 @@ def _update_flow_cache(code, current, cache_dir=None):
         )
         # 兼容旧缓存：净值 0/负数同样视为缺失。
         cached["NAV"] = cached["NAV"].where(cached["NAV"] > 0)
-        cached["Flow"] = pd.to_numeric(
-            cached["Flow"], errors="coerce"
-        )
     else:
         cached = None
 
     # 首次运行，或者缓存结构不完整。
     if cached is None:
         merged = current.copy()
-        merged["Flow"] = (
-            merged["Share"].diff() * merged["NAV"] / 1e8
+        merged["Scale"] = calc_scale(
+            merged["Share"], merged["NAV"]
         )
-        changed_dates = set(merged.index)
-
         print(
-            f"[资金流缓存] {code}：本地无可用缓存，"
-            f"按 {len(merged)} 个交易日全量计算"
+            f"[资金规模缓存] {code}：本地无可用缓存，"
+            f"按 {len(merged)} 个交易日全量计算规模"
         )
 
     else:
         old_version = cached.attrs.get("flow_cache_version", 0)
+        needs_migrate = (
+            old_version != FLOW_CACHE_VERSION
+            or "Scale" not in cached.columns
+        )
 
         # 保留缓存中已有的历史数据，只更新本轮涉及的日期。
         merged = cached.copy()
@@ -1224,93 +1254,61 @@ def _update_flow_cache(code, current, cache_dir=None):
                 merged.index.union(current.index)
             )
 
-        # 更新份额和净值。
+        # 更新份额和净值（原始数据不丢失）。
         merged.loc[current.index, ["Share", "NAV"]] = (
             current[["Share", "NAV"]]
         )
 
         merged = merged.sort_index()
 
-        # 公式版本发生变化时，重算全部历史资金流。
-        if old_version != FLOW_CACHE_VERSION:
-            merged["Flow"] = (
-                merged["Share"].diff()
-                * merged["NAV"]
-                / 1e8
+        # 版本变化或从旧 Flow 缓存迁移：用已有 Share/NAV 本地全量重算，
+        # 纯本地计算，不联网、不重新下载任何历史数据。
+        if needs_migrate:
+            merged["Scale"] = calc_scale(
+                merged["Share"], merged["NAV"]
             )
 
             print(
-                f"[资金流缓存] {code}：计算公式版本由 v{old_version} "
-                f"变为 v{FLOW_CACHE_VERSION}，"
-                f"重算全部 {len(merged)} 个交易日"
+                f"[资金规模缓存] {code}：计算结构由 v{old_version} "
+                f"迁移到 v{FLOW_CACHE_VERSION}，"
+                f"用本地份额/净值重算全部 {len(merged)} 个交易日规模"
             )
 
         elif changed_dates:
-            # 份额变化会影响当天和下一个交易日的资金流。
-            affected_dates = set(changed_dates)
-
-            all_dates = list(merged.index)
-            positions = {
-                date: i for i, date in enumerate(all_dates)
-            }
-
+            # 规模是时点存量：份额或净值变化只影响当日规模本身。
             for date in changed_dates:
-                pos = positions.get(date)
-                if pos is not None and pos + 1 < len(all_dates):
-                    affected_dates.add(all_dates[pos + 1])
-
-            # 只更新受影响的资金流。
-            for date in affected_dates:
-                pos = positions.get(date)
-                if pos is None:
+                if date not in merged.index:
                     continue
-
-                today_share = merged.iloc[pos]["Share"]
-                today_nav = merged.iloc[pos]["NAV"]
-
-                if pos == 0:
-                    previous_share = float("nan")
-                else:
-                    previous_share = merged.iloc[pos - 1]["Share"]
-
-                if (
-                    pd.notna(today_share)
-                    and pd.notna(previous_share)
-                    and pd.notna(today_nav)
-                ):
-                    flow = (
-                        (today_share - previous_share)
-                        * today_nav
-                        / 1e8
-                    )
-                else:
-                    flow = float("nan")
-
-                merged.at[date, "Flow"] = flow
+                merged.at[date, "Scale"] = calc_scale(
+                    merged.at[date, "Share"],
+                    merged.at[date, "NAV"],
+                )
 
             print(
-                f"[资金流缓存] {code}：份额或净值有 "
+                f"[资金规模缓存] {code}：份额或净值有 "
                 f"{len(changed_dates)} 个日期发生变化，"
-                f"重算 {len(affected_dates)} 个日期的资金流"
+                f"重算 {len(changed_dates)} 个日期的资金规模"
             )
 
         else:
             print(
-                f"[资金流缓存] {code}：份额和净值与本地缓存一致，"
-                f"资金流无需重算"
+                f"[资金规模缓存] {code}：份额和净值与本地缓存一致，"
+                f"资金规模无需重算"
             )
 
     merged.index.name = "Date"
-    merged = merged[["Share", "NAV", "Flow"]]
 
-    # 份额或净值缺失的日期，资金流必须是 NaN，
+    # 输出统一为 Share、NAV、Scale 三列；旧 Flow 列不再保留。
+    merged = merged[["Share", "NAV", "Scale"]]
+
+    # 份额或净值缺失的日期，资金规模必须是 NaN，
     # 不能被旧缓存中残留的 0 污染，否则曲线会掉到 0。
     missing_inputs = merged["Share"].isna() | merged["NAV"].isna()
-    merged.loc[missing_inputs, "Flow"] = float("nan")
+    merged.loc[missing_inputs, "Scale"] = float("nan")
 
     merged.attrs["flow_cache_version"] = FLOW_CACHE_VERSION
 
-    # 原子写入，避免程序中断造成缓存文件损坏。
+    # 原子写入：临时文件 → 校验 → 备份 → 原子替换。
     _write_cache(path, merged)
 
     return merged
@@ -1327,13 +1325,13 @@ def calc_etf_flow(
     cache_dir=None,
 ):
     """
-    计算单只 ETF 资金流，并使用本地计算结果缓存。
+    计算单只 ETF 资金规模，并使用本地计算结果缓存。
 
-    dates 必须包含展示区间前一个交易日，
-    用于计算第一个展示日的份额变化。
+    资金规模 = NAV × Share / 1e8，是当日时点存量，只依赖当日份额与净值，
+    不需要前一交易日基准日（为兼容采集调度，dates 仍可含基准日，不影响结果）。
 
     返回：
-        DataFrame，包含 Share、NAV、Flow 三列。
+        DataFrame，包含 Share、NAV、Scale 三列（Scale 为资金规模，亿元）。
     """
     code = _normalize_code(code)
     dates = [_date_str(d) for d in dates]
@@ -1427,18 +1425,18 @@ def get_flow_board(#是一个总调度函数，它自己不负责具体的资金
     )
     sz_raw = get_share_sz_raw(all_dates, cache_dir=cache_dir) if sz_codes else None#如果有深交所ETF，就提前获取深交所份额原始数据
 
-    for idx, (name, code) in enumerate(etf_pool.items(), start=1):#遍历ETF，逐只计算资金流
+    for idx, (name, code) in enumerate(etf_pool.items(), start=1):#遍历ETF，逐只计算资金规模
         market = _market_of(code)
-        print(f"[资金流] ({idx}/{len(etf_pool)}) {name} {code}")
+        print(f"[资金规模] ({idx}/{len(etf_pool)}) {name} {code}")
         try:
             df = calc_etf_flow(
                 code, all_dates, name=name, market=market,
                 snapshots=snapshots, sz_raw=sz_raw, cache_dir=cache_dir,
             )
-            columns.append(df["Flow"].reindex(show_dates).rename(name))
+            columns.append(df["Scale"].reindex(show_dates).rename(name))
         except Exception as exc:
             print(
-                f"[资金流] ({idx}/{len(etf_pool)}) {name} {code} "
+                f"[资金规模] ({idx}/{len(etf_pool)}) {name} {code} "
                 f"计算失败，该列全部填 NaN：{exc}"
             )
             columns.append(_empty_series(show_dates, name))
@@ -1790,7 +1788,10 @@ def _read_flow_pkl(code, cache_dir=None):
       - 读取失败只返回原因，绝不 unlink；
       - 严格只认 {code}.pkl，不会匹配 .pkl.bak。
 
-    返回 (DataFrame[Share, NAV, Flow] 或 None, 失败原因或 "")。
+    返回 (DataFrame[Share, NAV, Scale] 或 None, 失败原因或 "")。
+
+    Scale 优先读缓存中的 Scale 列；旧缓存只有 Share/NAV（或 Flow）时，
+    用本地 Share×NAV 现算 Scale，不联网、不写文件，保证看板始终展示资金规模。
     """
     path = _flow_pkl_path(code, cache_dir=cache_dir)
 
@@ -1805,20 +1806,32 @@ def _read_flow_pkl(code, cache_dir=None):
     if not isinstance(raw, pd.DataFrame) or raw.empty:
         return None, f"{path.name} 为空或类型异常"
 
-    missing = {"Share", "NAV", "Flow"} - set(raw.columns)
+    # Share、NAV 是原始基础字段，必须有；Scale/Flow 至少有一个用于取值或兜底重算。
+    missing = {"Share", "NAV"} - set(raw.columns)
     if missing:
         return None, f"{path.name} 缺少字段 {sorted(missing)}"
+    if "Scale" not in raw.columns and "Flow" not in raw.columns:
+        return None, f"{path.name} 缺少 Scale/Flow 字段"
 
-    frame = raw[["Share", "NAV", "Flow"]].copy()
+    frame = raw.copy()
     frame.index = pd.to_datetime(frame.index, errors="coerce")
     frame = frame.loc[~frame.index.isna()].sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
 
-    for column in ("Share", "NAV", "Flow"):
+    for column in ("Share", "NAV"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
 
     # 净值 0/负数视为缺失，与采集口径一致。
     frame["NAV"] = frame["NAV"].where(frame["NAV"] > 0)
+
+    # Scale：优先用缓存中已迁移的列；否则用原始份额/净值本地计算（不写文件）。
+    if "Scale" in frame.columns:
+        frame["Scale"] = pd.to_numeric(frame["Scale"], errors="coerce")
+    else:
+        # 旧缓存尚未迁移：本地即时计算，避免看板回退成旧的 Flow 口径。
+        frame["Scale"] = calc_scale(frame["Share"], frame["NAV"])
+
+    frame = frame[["Share", "NAV", "Scale"]]
 
     if frame.empty:
         return None, f"{path.name} 无有效日期"
@@ -1828,13 +1841,13 @@ def _read_flow_pkl(code, cache_dir=None):
 
 def load_flow_board_pkl(etf_pool=None, start=None, cache_dir=None):
     """
-    只读从 etf_daily/*.pkl 构建资金流明细表（看板唯一数据源）。
+    只读从 etf_daily/*.pkl 构建资金规模明细表（看板唯一数据源）。
 
     返回 (detail, status)：
-      detail: index=日期，列为 ETF 名称 + "合计"；
+      detail: index=日期，列为 ETF 名称 + "合计"，单位为亿元的时点资金规模；
       status: 每只 ETF 的读取状态（名称/代码/可用/原因/有效值）。
 
-    绝不联网、绝不写文件、绝不回退 CSV。
+    绝不联网、绝不写文件、绝不回退 CSV。合计按日期汇总各 ETF 当日规模。
     """
     pool = ALL_FLOW_ETF_POOL if etf_pool is None else etf_pool
 
@@ -1855,14 +1868,14 @@ def load_flow_board_pkl(etf_pool=None, start=None, cache_dir=None):
             )
             continue
 
-        flows[name] = frame["Flow"]
+        flows[name] = frame["Scale"]
         rows.append(
             {
                 "名称": name,
                 "代码": code,
                 "可用": True,
                 "原因": "",
-                "有效值": int(frame["Flow"].notna().sum()),
+                "有效值": int(frame["Scale"].notna().sum()),
             }
         )
 
@@ -1910,7 +1923,7 @@ def load_flow_dashboard_data(start=FLOW_DISPLAY_START, cache_dir=None):
 
     if detail.empty:
         raise FlowCacheError(
-            "没有可用的 etf_daily 资金流缓存。请运行 "
+            "没有可用的 etf_daily 资金规模缓存。请运行 "
             "`python examples/observation/etf_flow.py` 生成缓存。"
         )
 
