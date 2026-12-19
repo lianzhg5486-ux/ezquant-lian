@@ -31,5 +31,5 @@ setup(
         "Programming Language :: Python :: 3.12",
         "Topic :: Office/Business :: Financial :: Investment",
     ],
-    keywords="quant trading A-share ETF backtest investment 量化 投资 回测",
+    keywords="quant trading A-share ETF investment 量化 投资",
 )
