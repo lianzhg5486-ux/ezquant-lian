@@ -86,12 +86,13 @@ TASKS = {
     "macro": update_macro,
     "value": update_value_board,
 }
+DEFAULT_TASKS = tuple(TASKS)
 
 
 def main(argv=None):
     args = list(argv if argv is not None else sys.argv[1:])
     if not args:
-        args = list(TASKS)
+        args = list(DEFAULT_TASKS)
 
     unknown = [name for name in args if name not in TASKS]
     if unknown:

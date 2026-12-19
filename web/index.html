@@ -348,6 +348,7 @@
         <span id="techRegWrap" style="display:none;align-items:center;gap:6px">
           <label style="font-size:11px;color:var(--text-3)">回归周期</label>
           <select id="techRegPeriod" style="min-width:76px">
+            <option value="13">13 日</option>
             <option value="20">20 日</option>
             <option value="25" selected>25 日</option>
             <option value="60">60 日</option>
@@ -1038,6 +1039,13 @@
     const regLast=[...reg].reverse().find(v=>v!==null)||null;
     // 稳健参考线/显示范围：异常峰值不参与统计，但原始得分序列保持不变。
     const band=(T.subSel==='regmom')?robustScoreBand(reg.map(v=>v?v.score:null)):null;
+    // 一阶导数：相邻有效得分差；缺失或无前值保持 null，不补零、不平滑。
+    const showDeriv=(T.subSel==='regmom');
+    const regScores=reg.map(v=>v?v.score:null);
+    const regDiff=regScores.map((v,i)=>{
+      const prev=i>0?regScores[i-1]:null;
+      return (Number.isFinite(v)&&Number.isFinite(prev))?(v-prev):null;
+    });
 
     // 统计卡：前两张固定；后两张随副图选择联动（回归动量时展示年化/R²/得分）。
     const cards=[
@@ -1085,15 +1093,37 @@
     // 副图 series：紧贴主图下方，与主图共享同一 x 轴索引组
     const sub=subIndicatorOption(T.subSel,S,idx,pick,reg,band);
     sub.series.forEach(s=>{ s.xAxisIndex=1; s.yAxisIndex=1; series.push(s); });
+    // 回归动量专用：第三个独立柱状图，显示得分一阶导数。
+    if(showDeriv){
+      series.push({name:'得分一阶导数',type:'bar',barMaxWidth:8,xAxisIndex:2,yAxisIndex:2,
+        data:regDiff.map(v=>({value:v,itemStyle:{color:v>=0?TECH_COL.up:TECH_COL.down}}))});
+    }
 
-    // 单一图表：两个 grid 共享时间轴，dataZoom 同时作用于两个 xAxis，axisPointer.link 同步悬停。
+    // 单一图表：主图/副图/导数图共享时间轴，dataZoom 与 axisPointer 同步联动。
+    const grids=[
+      {left:56,right:18,top:44,height:'56%'},   // 主图
+      showDeriv?{left:56,right:18,top:'66%',height:'14%'}:{left:56,right:18,top:'70%',height:'16%'}
+    ];
+    if(showDeriv) grids.push({left:56,right:18,top:'80%',height:'10%'});  // 导数柱状图
+    const xAxes=[
+      {type:'category',data:dates,gridIndex:0,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{show:false},splitLine:{show:false}},
+      {type:'category',data:dates,gridIndex:1,axisLine:{lineStyle:{color:'#23304a'}},
+        axisLabel:{show:!showDeriv,color:'#6c7d9c',fontSize:10},splitLine:{show:false}}
+    ];
+    if(showDeriv) xAxes.push(
+      {type:'category',data:dates,gridIndex:2,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{color:'#6c7d9c',fontSize:9},splitLine:{show:false}}
+    );
+    const yAxes=[
+      {scale:true,gridIndex:0,axisLabel:{color:'#6c7d9c',fontSize:10},splitLine:{lineStyle:{color:'#1c2740'}}},
+      Object.assign({scale:true,gridIndex:1,axisLabel:{color:'#6c7d9c',fontSize:9},splitLine:{lineStyle:{color:'#1c2740'}}},sub.yAxis||{})
+    ];
+    if(showDeriv) yAxes.push({scale:true,gridIndex:2,name:'Δ得分',nameTextStyle:{color:'#6c7d9c',fontSize:9},
+      axisLabel:{color:'#6c7d9c',fontSize:9},splitLine:{lineStyle:{color:'#1c2740'}}});
+    const zoomAxes=showDeriv?[0,1,2]:[0,1];
     if(!techChart) techChart=echarts.init($('#techChart'),null,{renderer:'canvas'});
     techChart.setOption({
       backgroundColor:'transparent',animationDuration:300,
-      grid:[
-        {left:56,right:18,top:44,height:'56%'},   // 主图
-        {left:56,right:18,top:'70%',height:'16%'}  // 副图，紧贴主图下方
-      ],
+      grid:grids,
       tooltip:{trigger:'axis',axisPointer:{type:'cross',link:[{xAxisIndex:'all'}]},
         backgroundColor:'#0f1522',borderColor:'#23304a',textStyle:{color:'#e7eefc',fontSize:12},
         formatter:p=>{
@@ -1112,22 +1142,18 @@
             const rv=reg[p[0].dataIndex];
             if(rv) h+='<br>年化 '+fmtNum(rv.annual*100)+'% · R² '+fmtNum(rv.r2,3)+' · 得分 '+fmtNum(rv.score,3)+
               ((band&&band.clipped.indexOf(p[0].dataIndex)>=0)?' <span style="color:#ff4d5e">⚠ 超出显示范围</span>':'');
+            const dv=p.find(x=>x.seriesName==='得分一阶导数');
+            if(dv&&dv.value!==null&&dv.value!==undefined) h+='<br>得分一阶导数：<b style="color:'+(dv.value>=0?COL.up:COL.down)+'">'+fmtSigned(dv.value,3)+'</b>';
           }
           return h;
         }},
       legend:{data:series.filter(s=>s.name).map(s=>s.name),top:4,textStyle:{color:'#9fb0cd',fontSize:10},inactiveColor:'#556'},
       axisPointer:{link:[{xAxisIndex:'all'}]},
-      xAxis:[
-        {type:'category',data:dates,gridIndex:0,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{show:false},splitLine:{show:false}},
-        {type:'category',data:dates,gridIndex:1,axisLine:{lineStyle:{color:'#23304a'}},axisLabel:{color:'#6c7d9c',fontSize:10},splitLine:{show:false}}
-      ],
-      yAxis:[
-        {scale:true,gridIndex:0,axisLabel:{color:'#6c7d9c',fontSize:10},splitLine:{lineStyle:{color:'#1c2740'}}},
-        Object.assign({scale:true,gridIndex:1,axisLabel:{color:'#6c7d9c',fontSize:9},splitLine:{lineStyle:{color:'#1c2740'}}},sub.yAxis||{})
-      ],
+      xAxis:xAxes,
+      yAxis:yAxes,
       dataZoom:[
-        {type:'inside',xAxisIndex:[0,1],start:0,end:100},
-        {type:'slider',xAxisIndex:[0,1],bottom:6,height:20,start:0,end:100,
+        {type:'inside',xAxisIndex:zoomAxes,start:0,end:100},
+        {type:'slider',xAxisIndex:zoomAxes,bottom:6,height:20,start:0,end:100,
          borderColor:'#23304a',fillerColor:'rgba(74,158,255,.12)',handleStyle:{color:'#4a9eff'},
          textStyle:{color:'#6c7d9c',fontSize:10},dataBackground:{lineStyle:{color:'#3a4a68'},areaStyle:{color:'#1c2740'}}}
       ],

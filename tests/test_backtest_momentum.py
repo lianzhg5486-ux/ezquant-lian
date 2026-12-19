@@ -117,30 +117,31 @@ def test_benchmark_aligned_at_initial_cash(frame):
     assert len(benchmark) == len(equity)
 
 
-def test_two_strategies_are_independent_and_reproducible():
+def test_only_twenty_five_day_window_is_configured_and_reproducible():
+    assert bt.WINDOWS == (25,)
+    assert set(bt.TP_SL) == {25}
+    assert set(bt.WINDOW_COLORS) == {25}
+
     cache = bt.load_index_cache()
     expected_first = pd.read_csv(bt.TECH_CACHE_DIR / f"{bt.SYMBOL}.csv")["date"].min()
     assert cache.index[0] == pd.to_datetime(expected_first)
     assert {"Open", "Close"}.issubset(cache.columns)
 
     start = max(bt.WINDOWS) - 1
-    run_a = bt.run_backtest(cache, 60, start_index=start)
-    run_b = bt.run_backtest(cache, 60, start_index=start)
-    short = bt.run_backtest(cache, 25, start_index=start)
+    run_a = bt.run_backtest(cache, 25, start_index=start)
+    run_b = bt.run_backtest(cache, 25, start_index=start)
 
     pd.testing.assert_series_equal(run_a["equity"], run_b["equity"])
     pd.testing.assert_frame_equal(run_a["trades"], run_b["trades"])
     assert run_a["equity"].iloc[0] == pytest.approx(bt.INITIAL_CASH)
-    assert short["equity"].iloc[0] == pytest.approx(bt.INITIAL_CASH)
-    assert run_a["metrics"]["最终资金"] != pytest.approx(
-        short["metrics"]["最终资金"]
-    )
+    assert np.isfinite(run_a["score"].iloc[start])
+
     entries = run_a["metrics"]["交易次数"]
     assert run_a["metrics"]["买卖笔数"] in (2 * entries, 2 * entries - 1)
 
-    take_profit, stop_loss = bt.TP_SL[60]
+    take_profit, stop_loss = bt.TP_SL[25]
     stopped = bt.run_backtest(
-        cache, 60, start_index=start, take_profit=take_profit, stop_loss=stop_loss
+        cache, 25, start_index=start, take_profit=take_profit, stop_loss=stop_loss
     )
     assert stopped["metrics"]["止盈次数"] > 0
     assert stopped["metrics"]["止损次数"] > 0

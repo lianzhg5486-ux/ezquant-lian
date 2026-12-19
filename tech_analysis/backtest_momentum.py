@@ -1,7 +1,7 @@
 """创业板指回归动量策略回测（独立程序）。
 
-标的仅 sh000300（沪深300），假设指数可直接买卖；60 日与 25 日两套策略
-各自独立使用 150,000 元初始资金，并与同期买入持有基准对比。
+标的仅 sh000300（沪深300），假设指数可直接买卖；仅保留 25 日动量策略，
+以 150,000 元初始资金独立运行，并与同期买入持有基准对比。
 
 回归动量公式与 ``web/index.html`` 中的 ``calcRegMomentum`` 完全一致：
 对窗口内对数收盘价与交易日序号做线性回归，年化趋势收益率 = exp(slope*250)-1，
@@ -26,7 +26,7 @@
     python -m tech_analysis.backtest_momentum
 
 输出：
-    output/momentum_backtest/equity_curves.csv   五条资金曲线（有/无止盈止损 + 基准）
+    output/momentum_backtest/equity_curves.csv   25日策略资金曲线（有/无止盈止损 + 基准）
     output/momentum_backtest/equity_curves.png   净值/盈利对比图
 """
 
@@ -47,9 +47,10 @@ from tech_analysis.generate_data import OUTPUT_DIR as TECH_CACHE_DIR  # noqa: E4
 SYMBOL = "sh000300"
 INDEX_NAME = "沪深300"
 INITIAL_CASH = 150_000.0
-WINDOWS = (60, 25)
+WINDOWS = (25,)
 # 各窗口的止盈/止损阈值（持仓收益率，小数）；None 表示不启用，保留原始回测结果。
-TP_SL = {60: (0.80, -0.04), 25: (0.80, -0.04)}
+TP_SL = {25: (0.80, -0.04)}
+WINDOW_COLORS = {25: "#a78bfa"}
 TRADING_DAYS_PER_YEAR = 250
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output" / "momentum_backtest"
 
@@ -281,21 +282,29 @@ def _format_number(value: float, kind: str) -> str:
 
 
 def save_outputs(results: dict, benchmark: pd.Series) -> tuple[Path, Path]:
-    """保存五条资金曲线及对比图。matplotlib 仅在实际出图时导入。"""
+    """保存25日策略资金曲线及对比图。matplotlib 仅在实际出图时导入。"""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    curve_specs = []
+    for window in WINDOWS:
+        color = WINDOW_COLORS[window]
+        curve_specs.extend(
+            [
+                (f"{window}日策略资金（无止盈止损）",
+                 results[(window, False)]["equity"], color, "-"),
+                (f"{window}日策略资金（止盈止损）",
+                 results[(window, True)]["equity"], color, "--"),
+            ]
+        )
+    curve_specs.append(
+        (f"{INDEX_NAME}买入持有资金", benchmark, "#8899aa", "-")
+    )
     curves = pd.DataFrame(
-        {
-            "60日策略资金（无止盈止损）": results[(60, False)]["equity"],
-            "60日策略资金（止盈止损）": results[(60, True)]["equity"],
-            "25日策略资金（无止盈止损）": results[(25, False)]["equity"],
-            "25日策略资金（止盈止损）": results[(25, True)]["equity"],
-            "创业板指买入持有资金": benchmark,
-        }
+        {name: series for name, series, _, _ in curve_specs}
     )
     curves.index.name = "date"
     csv_path = OUTPUT_DIR / "equity_curves.csv"
@@ -304,15 +313,8 @@ def save_outputs(results: dict, benchmark: pd.Series) -> tuple[Path, Path]:
     plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
     fig, ax = plt.subplots(figsize=(14, 7), dpi=120)
-    styles = (
-        ("#4a9eff", "-"),
-        ("#4a9eff", "--"),
-        ("#a78bfa", "-"),
-        ("#a78bfa", "--"),
-        ("#8899aa", "-"),
-    )
-    for column, (color, style) in zip(curves.columns, styles):
-        ax.plot(curves.index, curves[column], label=column, color=color,
+    for name, series, color, style in curve_specs:
+        ax.plot(series.index, series, label=name, color=color,
                 linestyle=style, linewidth=1.2)
     ax.axhline(INITIAL_CASH, color="#3a4a68", linewidth=0.8, linestyle=":")
     ax.set_title(f"{INDEX_NAME}（{SYMBOL}）回归动量策略回测 · 初始资金 150,000 元")
@@ -336,15 +338,23 @@ def main() -> int:
         results[(window, True)] = run_backtest(
             frame, window, INITIAL_CASH, start_index, take_profit, stop_loss
         )
-    benchmark = buy_and_hold_benchmark(frame, results[(60, False)]["equity"].index)
+    first_window = WINDOWS[0]
+    benchmark = buy_and_hold_benchmark(
+        frame, results[(first_window, False)]["equity"].index
+    )
 
-    equity = results[(60, False)]["equity"]
+    equity = results[(first_window, False)]["equity"]
     print(f"标的：{INDEX_NAME}（{SYMBOL}）  本地缓存：{len(frame)} 个交易日")
     print(f"回测区间：{equity.index[0].date()} ~ {equity.index[-1].date()}（{len(equity)} 个交易日）")
-    print("五条曲线统一从 150,000 元起算；信号次日开盘成交；止盈止损按实际成交价判断。\n")
+    print("25日策略曲线统一从 150,000 元起算；信号次日开盘成交；止盈止损按实际成交价判断。\n")
 
-    columns = [(60, False), (60, True), (25, False), (25, True), None]
-    labels = ["60日 原策略", "60日 止盈止损", "25日 原策略", "25日 止盈止损", "买入持有基准"]
+    columns = []
+    labels = []
+    for window in WINDOWS:
+        columns.extend([(window, False), (window, True)])
+        labels.extend([f"{window}日 原策略", f"{window}日 止盈止损"])
+    columns.append(None)
+    labels.append("买入持有基准")
     header = ["指标"] + labels
     rows = [header]
     keys = ["最终资金", "累计盈利", "累计收益率", "年化收益率", "最大回撤",

@@ -39,6 +39,24 @@ def test_merge_keeps_earlier_history_and_overwrites_same_date(tmp_path):
     assert merged.index.is_monotonic_increasing
 
 
+def test_merge_normalizes_string_index_from_live_calculation(tmp_path):
+    detail_path = tmp_path / "detail.csv"
+    _frame({"2020-01-02": 1.0, "2024-01-03": 2.0}).to_csv(
+        detail_path, encoding="utf-8-sig"
+    )
+
+    new = pd.DataFrame(
+        {"合计": [5.0, 6.0]},
+        index=["2024-01-03", "2024-01-04"],
+    )
+    merged = _merge_csv_history(new, detail_path)
+
+    assert merged.index.is_monotonic_increasing
+    assert merged.loc[pd.Timestamp("2024-01-03"), "合计"] == 5.0
+    assert merged.loc[pd.Timestamp("2024-01-04"), "合计"] == 6.0
+    assert merged.loc[pd.Timestamp("2020-01-02"), "合计"] == 1.0
+
+
 def test_load_flow_cache_trims_to_business_start(tmp_path):
     detail_path = tmp_path / "detail.csv"
     category_path = tmp_path / "category.csv"

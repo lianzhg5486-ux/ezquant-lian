@@ -2000,6 +2000,11 @@ def _merge_csv_history(new_frame, path):
     path = Path(path)
     old = None
 
+    # 本轮数据可能使用日期字符串索引，先统一为 Timestamp，避免与旧 CSV 合并后混排。
+    new_frame = new_frame.copy()
+    new_frame.index = pd.to_datetime(new_frame.index, errors="coerce")
+    new_frame = new_frame.loc[~new_frame.index.isna()]
+
     if path.exists():
         try:
             old = pd.read_csv(path, index_col=0)
