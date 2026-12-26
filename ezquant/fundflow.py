@@ -198,7 +198,7 @@ def _cache_root(cache_dir=None):  #确定并创建缓存目录
     return root
 
 
-def _read_cache(path): #读取缓存，检查指定的缓存文件是否存在，如果存在，就读取其中的数据
+def _read_cache(path): #读取PKL缓存，检查指定的缓存文件是否存在，如果存在，就读取其中的数据
     try:
         if path.exists():#Path(__file__).resolve().parents[1] / "output" / "fundflow_cache"
             return pd.read_pickle(path)#Pickle 是 Python 常用的数据序列化格式，可以把 Python 数据对象保存到文件中，再重新读取
@@ -227,7 +227,7 @@ def _verify_pickle_file(path, expected_type=None):
     return True, ""
 
 
-def _write_cache(path, value): #保存缓存
+def _write_cache(path, value): #保存缓存，先写临时文件，确认没有问题后再替换，安全性更高
     """安全写入：临时文件 → 校验 → 备份 → 原子替换。
 
     备份策略（明确保留策略）：
@@ -276,7 +276,7 @@ def _empty_series(index, name): #生成空数据序列
     return pd.Series(float("nan"), index=index, name=name, dtype=float)
 
 
-def calc_scale(share, nav):
+def calc_scale(share, nav):#资金规模核心计算公式
     """逐日计算 ETF 资金规模（亿元）= 单位净值 × 基金份额 / 1e8。
 
     资金规模是当日时点存量，只依赖当日的份额与净值，不需要前一交易日数据。
@@ -302,7 +302,7 @@ def calc_scale(share, nav):
 # ============================================================
 
 
-def _get_trading_days_range(start, end=None):
+def _get_trading_days_range(start, end=None):#f获取指定日期范围内的交易日
     """
     返回 [目标区间前一个交易日, start 至 end 的全部交易日]。
     使用新浪 ETF 历史行情确定交易日历。
@@ -514,7 +514,7 @@ def get_share_sh(code, dates, snapshots=None):#从全市场快照中提取某只
 
 
 # ============================================================
-# 深交所份额：区间一次请求，多只 ETF 复用
+# 深交所份额：区间一次请求，多只 ETF 复用，按区间获取深交所 ETF 份额
 # ============================================================
 
 def get_share_sz_raw(dates, cache_dir=None):
@@ -1121,7 +1121,7 @@ def get_etf_nav(code, start, end, cache_dir=None):
 # ============================================================
 
 # ============================================================
-# 单只 ETF 资金流计算结果缓存
+# 单只 ETF 资金规模计算结果缓存
 # ============================================================
 
 def _flow_cache_path(code, cache_dir=None):

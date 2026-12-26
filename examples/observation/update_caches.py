@@ -13,12 +13,12 @@
 """
 
 import sys
-from pathlib import Path
+from pathlib import Path#负责处理文件路径,从模块中导入指定功能
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from ezquant.fundflow import DEFAULT_START, update_flow_cache
+from ezquant.fundflow import DEFAULT_START, update_flow_cache#代码解释：去 ezquant 文件夹，找到 fundflow.py 文件，从里面拿出两个东西
 from ezquant.index_valuation_GPT import INDEX_POOL, get_all_index_valuations
 from ezquant.industry_valuation import get_industry_valuation_data
 from ezquant.macrodata import get_macro_margin_data, get_macro_yield_data
@@ -30,13 +30,13 @@ from ezquant.jiucaishuo_live import (
 from ezquant.valuation import update_valuation_cache
 
 
-def update_flow():
+def update_flow():#更新资金流
     print(f"[采集] 资金流：{DEFAULT_START} 至今")
     detail, category = update_flow_cache(start=DEFAULT_START)
     print(f"[采集] 资金流完成：{detail.shape} / {category.shape}")
 
 
-def update_index_valuation():
+def update_index_valuation():# 更新宽基指数估值
     print("[采集] 宽基指数估值")
     summary = get_all_index_valuations(
         force_refresh=True,
@@ -46,7 +46,7 @@ def update_index_valuation():
     print(f"[采集] 宽基指数估值完成：{len(summary)} 个指数")
 
 
-def update_industry_valuation():
+def update_industry_valuation():# 更新行业估值
     print("[采集] 行业指数估值")
     snapshot = get_industry_valuation_data(force_refresh=True)
     print(
@@ -55,7 +55,7 @@ def update_industry_valuation():
     )
 
 
-def update_macro():
+def update_macro():# 更新宏观数据
     print("[采集] 宏观收益率")
     get_macro_yield_data(force_refresh=True)
     print("[采集] 融资融券")
@@ -63,7 +63,7 @@ def update_macro():
     print("[采集] 宏观数据完成")
 
 
-def update_value_board():
+def update_value_board(): # 更新性价比数据
     print("[采集] 性价比看板：韭圈儿估值与回撤")
     index_pool = {**INDEX_POOL, **VALUE_BOARD_ADDITIONAL_INDEXES}
     codes = tuple(index_pool.values())
@@ -79,7 +79,7 @@ def update_value_board():
     print("[采集] 性价比看板完成")
 
 
-TASKS = {
+TASKS = { # 将任务名称与函数对应起来，创建了一个 Python 字典
     "flow": update_flow,
     "valuation": update_index_valuation,
     "industry": update_industry_valuation,
@@ -89,7 +89,7 @@ TASKS = {
 DEFAULT_TASKS = tuple(TASKS)
 
 
-def main(argv=None):
+def main(argv=None):# 判断运行哪些任务 # 执行对应任务
     args = list(argv if argv is not None else sys.argv[1:])
     if not args:
         args = list(DEFAULT_TASKS)
