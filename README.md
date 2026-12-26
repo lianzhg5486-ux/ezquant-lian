@@ -48,7 +48,6 @@ ezquant-lian/
 │   └── __main__.py                # 自检入口：python -m tech_analysis
 │
 ├── examples/observation/          # ② 采集程序
-│   ├── etf_flow.py                # 资金流采集 + CSV/PNG 导出
 │   └── update_caches.py           # 统一缓存更新入口（全部数据源）
 │
 ├── web/                           # 只读静态看板（本地快照，不联网）
@@ -148,7 +147,7 @@ python examples\observation\update_caches.py value      # 性价比看板
 资金流也可以单独运行：
 
 ```powershell
-python examples\observation\etf_flow.py
+python examples\observation\update_caches.py flow
 ```
 
 ### 打开看板
@@ -169,7 +168,7 @@ python examples\observation\etf_flow.py
 核心文件：
 
 - `ezquant/fundflow.py`
-- `examples/observation/etf_flow.py`（采集）
+- `examples/observation/update_caches.py`（采集）
 - `web/index.html`（看板）
 
 ### ETF 范围

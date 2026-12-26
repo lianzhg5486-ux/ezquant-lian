@@ -18,7 +18,7 @@ python -m tech_analysis.generate_data --start 2026-11-01 --end 2026-12-18
    python examples/observation/update_caches.py value      # 性价比看板
 
    资金流也可单独采集：
-   python examples/observation/etf_flow.py
+   python examples/observation/update_caches.py flow
 
 3. 打开看板（只读本地快照，不会联网）
    python web/export_data.py

@@ -1924,7 +1924,7 @@ def load_flow_dashboard_data(start=FLOW_DISPLAY_START, cache_dir=None):
     if detail.empty:
         raise FlowCacheError(
             "没有可用的 etf_daily 资金规模缓存。请运行 "
-            "`python examples/observation/etf_flow.py` 生成缓存。"
+            "`python examples/observation/update_caches.py flow` 生成缓存。"
         )
 
     category = load_flow_category_pkl(detail, start=start)

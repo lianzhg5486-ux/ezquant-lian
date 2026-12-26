@@ -456,7 +456,7 @@
     const flow=D.flow;
     if(!flow || !flow.detail || !flow.detail.dates.length){
       const b=$('#flowBanner'); b.className='banner err show';
-      b.innerHTML='<b>资金规模缓存不可用：</b>没有可用的 etf_daily 资金规模数据。请运行 <code>python examples/observation/etf_flow.py</code> 生成缓存后重新导出。';
+      b.innerHTML='<b>资金规模缓存不可用：</b>没有可用的 etf_daily 资金规模数据。请运行 <code>python examples/observation/update_caches.py flow</code> 生成缓存后重新导出。';
       return;
     }
     F.dates=flow.detail.dates;
