@@ -45,13 +45,15 @@ ezquant-lian/
 │   ├── indicators.py              # MA/EMA、MACD、RSI、布林带、TR/ATR
 │   ├── signals.py                 # 金叉死叉、趋势、超买超卖等形态标签
 │   ├── generate_data.py           # 增量生成指数行情缓存 CSV
-│   ├── index_board.py             # 创业板指技术指标看板（Streamlit）
 │   └── __main__.py                # 自检入口：python -m tech_analysis
 │
-├── examples/observation/          # ② 采集程序与看板入口
+├── examples/observation/          # ② 采集程序
 │   ├── etf_flow.py                # 资金流采集 + CSV/PNG 导出
-│   ├── update_caches.py           # 统一缓存更新入口（全部数据源）
-│   └── fundflow_dashboard.py      # Streamlit 看板（唯一看板入口，纯本地缓存）
+│   └── update_caches.py           # 统一缓存更新入口（全部数据源）
+│
+├── web/                           # 只读静态看板（本地快照，不联网）
+│   ├── index.html                 # 前端看板：资金规模 / 性价比 / 技术分析 / 量化指标数据
+│   └── export_data.py             # 导出只读数据快照到 web/data/bundle.js
 │
 ├── tests/                         # ③ 自动化单元测试
 ├── tools/                         # ④ 可复用工具脚本
@@ -87,7 +89,7 @@ python -m pytest tests
 
 - 操作系统：Windows
 - Python：3.8 及以上
-- 主要依赖：AkShare、Pandas、NumPy、Matplotlib、Streamlit、Plotly
+- 主要依赖：AkShare、Pandas、NumPy、Matplotlib
 
 ```powershell
 pip install -r requirements.txt
@@ -124,10 +126,10 @@ pip install -r requirements.txt
 
 **看板与数据采集彻底分离。**
 
-- 看板（`examples/observation/fundflow_dashboard.py`）只读取 `output/` 中已有的 CSV、PKL、JSON 缓存。
+- 看板（`web/index.html`）只读取 `web/data/` 中由 `python web/export_data.py` 导出的本地只读数据快照（不联网、不改缓存）。
 - 看板运行时**不联网、不采集数据、不更新缓存、不自动补齐历史数据**。
 - 所有联网操作集中在独立采集程序中，通过 `local_only=True` 参数强制各数据模块只读缓存。
-- 缓存缺失、损坏或过期时，页面会明确提示并给出补数据命令，**不会自动联网**。
+- 缓存缺失、损坏或过期时，`web/export_data.py` 会明确报错，页面给出补数据命令，**不会自动联网**。
 
 ### 采集 / 更新缓存
 
@@ -149,22 +151,16 @@ python examples\observation\update_caches.py value      # 性价比看板
 python examples\observation\etf_flow.py
 ```
 
-### 启动看板
+### 打开看板
 
-```powershell
-python -m streamlit run examples\observation\fundflow_dashboard.py
-```
+直接用浏览器打开 `web/index.html`（`file://` 即可，无需服务器）；数据快照由 `python web/export_data.py` 导出到 `web/data/bundle.js`。
 
-浏览器访问 `http://localhost:8501`。
+看板页面（均为只读本地快照）：
 
-看板页面：
-
-- **资金流**：总览 / 8 个指数分类 / **单只 ETF**（新增）；顶部为区间累计资金流一览，下方为累计资金流曲线 + 每日资金流柱状图。
-- **指数估值**：宽基指数估值、行业指数估值。两者均为**表格在上、下方每个指数独占一行、左右两列（左 PE 蓝色 / 右 PB 红色）**，每张图各自独立纵轴，并显示数据层给出的 P25/P75 分位虚线；不使用卡片或折叠面板。
-- **市场环境**：国债收益率、融资融券。
-- **性价比看板**：韭圈儿估值与回撤评分表。
-
-Plotly 图表支持悬停、滚轮/框选缩放、双击重置；横轴缩放后纵轴自动适配可见区间（`components.html` 注入同源脚本，监听 `plotly_relayout` 重算 y 轴，留 6% 余量）。
+- **资金规模**：各分类与合计 ETF 的每日时点资金规模（单位净值 × 基金份额 ÷ 1e8）。
+- **性价比**：指数估值与回撤评分表，支持点击表头排序。
+- **技术分析**：指数 / ETF 行情与 MA、MACD、RSI、布林带、ATR 等指标，以及回归动量。
+- **量化指标数据**：四只 ETF 的 25 日回归动量最新值表格，支持点击表头排序。
 
 ---
 
@@ -174,7 +170,7 @@ Plotly 图表支持悬停、滚轮/框选缩放、双击重置；横轴缩放后
 
 - `ezquant/fundflow.py`
 - `examples/observation/etf_flow.py`（采集）
-- `examples/observation/fundflow_dashboard.py`（看板）
+- `web/index.html`（看板）
 
 ### ETF 范围
 
@@ -348,7 +344,7 @@ python tools\check_index_valuation_cache.py
 python -m tech_analysis                      # 离线自检（合成行情）
 python -m tech_analysis --etf 沪深300ETF      # 真实行情快照
 python tech_analysis\generate_data.py        # 增量更新指数与 ETF 行情缓存（默认最近 20 天）
-python -m streamlit run tech_analysis\index_board.py   # 创业板指技术指标看板
+python web/export_data.py                    # 导出只读数据快照并刷新 web/index.html 看板
 ```
 
 指数行情缓存：`output/index_data_tech_analysis/*.csv`；ETF 前复权行情缓存：`output/index_data_tech_analysis_qfq/*.csv`。

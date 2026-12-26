@@ -20,17 +20,16 @@ python -m tech_analysis.generate_data --start 2026-11-01 --end 2026-12-18
    资金流也可单独采集：
    python examples/observation/etf_flow.py
 
-3. 启动看板（只读本地缓存，不会联网）
-   python -m streamlit run examples/observation/fundflow_dashboard.py
-   浏览器打开 http://localhost:8501
+3. 打开看板（只读本地快照，不会联网）
+   python web/export_data.py
+   浏览器直接打开 web/index.html
 
 4. 技术分析
    python -m tech_analysis
    python tech_analysis/generate_data.py
-   python -m streamlit run tech_analysis/index_board.py
 
 说明
 ----
-- 看板只读取 output/ 下的缓存；缓存缺失或损坏时会提示，不会自动联网。
+- 看板只读取 web/data/ 下的本地只读快照（由 web/export_data.py 导出）；缓存缺失或损坏时会提示，不会自动联网。
 - 资金流统一计算与采集起始日期为 2024-01-01；缓存中更早的历史数据原样保留。
 - 不要删除、移动、覆盖或重建 output/ 目录中的已有缓存。
