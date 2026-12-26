@@ -1,5 +1,6 @@
 """缓存更新入口与一键更新脚本的调度测试。"""
 
+from datetime import date
 import subprocess
 import sys
 
@@ -49,16 +50,60 @@ def test_update_all_runs_three_steps_in_order(monkeypatch, capsys):
     monkeypatch.setattr(update_all.subprocess, "run", fake_run)
 
     assert update_all.main() == 0
-    assert [call[0] for call in calls] == [command for _, command in update_all.STEPS]
+    expected = update_all.build_steps(*update_all._resolve_date_window(None, None, date.today()))
+    assert [call[0] for call in calls] == [command for _, command in expected]
     assert all(call[1] == update_all.ROOT for call in calls)
     assert all(call[2] is False for call in calls)
     assert all(call[0][0] == sys.executable for call in calls)
+
+    # 默认向 generate_data 传递最近 20 天的日期区间
+    generate_command = calls[1][0]
+    assert generate_command[1:3] == ("-m", "tech_analysis.generate_data")
+    start = date.fromisoformat(generate_command[generate_command.index("--start") + 1])
+    end = date.fromisoformat(generate_command[generate_command.index("--end") + 1])
+    assert (end - start).days == update_all.DEFAULT_RECENT_DAYS - 1
+    assert end == date.today()
 
     output = capsys.readouterr().out
     assert "update_caches 成功" in output
     assert "generate_data 成功" in output
     assert "export_data 成功" in output
     assert "耗时" in output
+
+
+def test_update_all_passes_custom_date_range(monkeypatch):
+    calls = []
+
+    def fake_run(command, cwd, check):
+        calls.append(tuple(command))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(update_all.subprocess, "run", fake_run)
+
+    assert update_all.main(["--start", "2024-01-01", "--end", "2024-01-31"]) == 0
+    assert calls[1] == (
+        sys.executable,
+        "-m",
+        "tech_analysis.generate_data",
+        "--start",
+        "2024-01-01",
+        "--end",
+        "2024-01-31",
+    )
+    assert calls[0] == update_all.STEPS[0][1]
+    assert calls[2] == update_all.STEPS[2][1]
+
+
+def test_update_all_rejects_reversed_date_range(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        update_all.subprocess,
+        "run",
+        lambda command, cwd, check: calls.append(tuple(command)) or subprocess.CompletedProcess(command, 0),
+    )
+    with pytest.raises(SystemExit):
+        update_all.main(["--start", "2024-02-01", "--end", "2024-01-01"])
+    assert calls == []
 
 
 def test_update_all_stops_on_failure(monkeypatch, capsys):
@@ -71,7 +116,8 @@ def test_update_all_stops_on_failure(monkeypatch, capsys):
     monkeypatch.setattr(update_all.subprocess, "run", fake_run)
 
     assert update_all.main() == 1
-    assert calls == [command for _, command in update_all.STEPS[:2]]
+    expected = update_all.build_steps(*update_all._resolve_date_window(None, None, date.today()))
+    assert calls == [command for _, command in expected[:2]]
 
     output = capsys.readouterr().out
     assert "generate_data 失败" in output

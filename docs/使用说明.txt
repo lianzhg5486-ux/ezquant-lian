@@ -5,6 +5,11 @@ ezquant-lian 使用说明
    pip install -r requirements.txt
 
 2. 更新本地缓存（唯一联网步骤，可重复执行做增量更新）
+
+python tools\update_all.py                                     # 默认最近 20 天
+python tools\update_all.py --start 2026-11-01 --end 2026-12-18  # 指定区间
+python -m tech_analysis.generate_data --start 2026-11-01 --end 2026-12-18
+
    python examples/observation/update_caches.py            # 全部
    python examples/observation/update_caches.py flow       # 仅资金流
    python examples/observation/update_caches.py valuation  # 宽基估值

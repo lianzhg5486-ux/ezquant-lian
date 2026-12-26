@@ -59,7 +59,11 @@ from ezquant.data import INDEX_POOL  # noqa: E402
 from tech_analysis.index_data import DEFAULT_INDEX_POOL  # noqa: E402
 from tech_analysis.signals import tech_signals  # noqa: E402
 from tech_analysis.indicators import ema  # noqa: E402
-from tech_analysis.generate_data import OUTPUT_DIR as TECH_CACHE_DIR  # noqa: E402
+from tech_analysis.generate_data import (  # noqa: E402
+    ETF_ALL_POOL,
+    OUTPUT_DIR as TECH_CACHE_DIR,
+    QFQ_OUTPUT_DIR as ETF_QFQ_CACHE_DIR,
+)
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
@@ -285,8 +289,13 @@ def export_technical() -> dict:
     indices = {}
     errors = []
     latest_date = ""
-    for name, symbol in DEFAULT_INDEX_POOL.items():
-        path = TECH_CACHE_DIR / f"{symbol}.csv"
+    symbol_specs = [
+        (name, symbol, TECH_CACHE_DIR) for name, symbol in DEFAULT_INDEX_POOL.items()
+    ] + [
+        (code, symbol, ETF_QFQ_CACHE_DIR) for code, symbol in ETF_ALL_POOL.items()
+    ]
+    for name, symbol, cache_dir in symbol_specs:
+        path = cache_dir / f"{symbol}.csv"
         if not path.exists():
             errors.append(f"{name}（{symbol}）缺少本地行情缓存")
             continue
@@ -334,8 +343,8 @@ def export_technical() -> dict:
             "history_start": min(
                 (it["start"] for it in indices.values() if it["start"]), default=""
             ),
-            "source": "output/index_data_tech_analysis/*.csv（只读）",
-            "note": "行情来自本地 CSV 缓存，各指数以自身最早有效交易日为起点（indices[symbol].dates[0]），不统一截断；指标由现有 tech_analysis.signals.tech_signals 计算，CCI 取缓存预计算列；不联网、不重复下载。",
+            "source": "指数：output/index_data_tech_analysis/*.csv；ETF：output/index_data_tech_analysis_qfq/*.csv（前复权，只读）",
+            "note": "行情来自本地 CSV 缓存，ETF 统一使用腾讯前复权行情；各标的以自身最早有效交易日为起点（indices[symbol].dates[0]），不统一截断；指标由现有 tech_analysis.signals.tech_signals 计算，CCI 取缓存预计算列；不联网、不重复下载。",
             "errors": errors,
         },
         "indices": indices,

@@ -55,6 +55,7 @@ ezquant-lian/
 │
 ├── tests/                         # ③ 自动化单元测试
 ├── tools/                         # ④ 可复用工具脚本
+│   ├── update_all.py                   # 一键更新全部本地缓存（技术分析支持 --start/--end）
 │   ├── check_index_valuation_cache.py  # 宽基估值缓存质量检查
 │   └── upload_github.py                # GitHub 一键上传
 │
@@ -346,11 +347,26 @@ python tools\check_index_valuation_cache.py
 ```powershell
 python -m tech_analysis                      # 离线自检（合成行情）
 python -m tech_analysis --etf 沪深300ETF      # 真实行情快照
-python tech_analysis\generate_data.py        # 增量生成指数行情缓存
+python tech_analysis\generate_data.py        # 增量更新指数与 ETF 行情缓存（默认最近 20 天）
 python -m streamlit run tech_analysis\index_board.py   # 创业板指技术指标看板
 ```
 
-指数行情缓存：`output/index_data_tech_analysis/*.csv`。
+指数行情缓存：`output/index_data_tech_analysis/*.csv`；ETF 前复权行情缓存：`output/index_data_tech_analysis_qfq/*.csv`。
+
+### 一键更新与技术分析日期范围
+
+`tools/update_all.py` 是本地缓存统一更新入口，依次执行：五类缓存采集 → 技术分析行情增量更新 → 前端只读快照导出。
+其中技术分析步骤支持 `--start` / `--end` 指定更新区间，参数会透传给 `tech_analysis.generate_data.py`：
+
+```powershell
+python tools\update_all.py                                  # 默认只更新最近 20 天技术分析数据
+python tools\update_all.py --start 2026-11-01 --end 2026-12-18  # 指定日期区间
+python -m tech_analysis.generate_data --start 2026-11-01 --end 2026-12-18  # 单独运行技术分析更新
+```
+
+- **默认区间**：不传日期时只更新最近 20 个自然日（含当天），不再扫描更早历史。
+- **自定义区间**：只检查、获取并写入 `[开始日期, 结束日期]` 内缺失的交易日，区间之外的历史缓存原样保留，不删除、不覆盖、不重建。
+- 行情获取、缓存写入、增量补齐与 60 日 CCI 指标算法完全沿用原有逻辑；有界更新不再重复输出多年前的「当日无行情数据」日志。
 
 ---
 
